@@ -54,7 +54,7 @@ what it will install, and asks before installing anything:
 ```
 
 It supports apt (Debian/Ubuntu), dnf (Fedora), pacman (Arch), zypper (openSUSE) and Homebrew (macOS).
-Other options: `./install.sh --check` only reports what's installed. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
+Other options: `./install.sh --check` only reports what's installed, including whether rclone is connected to Google Drive. `--rclone-guide` prints the answers for `rclone config`. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
 
 There are **no Python packages to install**. Both scripts use only Python's standard library, so
 `pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own
@@ -280,7 +280,17 @@ The archives arrive in a `Takeout` folder in My Drive.
 
 ### 2. Connect rclone to Google Drive
 
-Install [rclone](https://rclone.org/install/), then run `rclone config`:
+Install [rclone](https://rclone.org/install/) (`./install.sh` does this). Then print the exact answers
+to give `rclone config`, tailored to this machine:
+
+```bash
+./install.sh --rclone-guide
+```
+
+It detects whether a browser can open here for the Google sign-in. A desktop can sign in directly.
+On a server or NAS, or over SSH, you sign in on another computer. Add `--desktop` or `--headless`
+if it guesses wrong. `./install.sh` also prints this guide on its own whenever rclone has no
+Google Drive connection yet. In short, `rclone config`:
 `n` (new remote) → name `gdrive` → storage `drive` → leave client id/secret blank →
 scope `1` (full access, needed for `--delete-remote`; use `2` read-only if you won't delete) →
 accept the rest of the defaults and sign in. On a headless machine, choose "no" for auto config
