@@ -106,39 +106,6 @@ The first command prints the answers to give `rclone config`. The server has no 
 finish signing in on your laptop, and the guide explains how. The connection is saved in `/config`.
 The next hourly check picks it up, or run `sync` straight away.
 
-### Coming from the old `install.sh` setup
-
-Earlier versions had an `install.sh` that installed the tools on the server itself and scheduled
-the sync there. The container replaces all of it: the tools are in the image,
-`docker/setup-container.sh` asks for the folders, and the container runs its own hourly sync.
-If you ran `./install.sh --setup` before, do this once:
-
-1. **Remove the old hourly job.** It would now fail every hour, because the scripts no longer
-   read its settings file. On Unraid:
-
-   ```bash
-   rm -f /boot/config/plugins/dynamix/media_backup-takeout-sync.cron && update_cron
-   ```
-
-   On other Linux, whichever was set up: `systemctl --user disable --now takeout-sync.timer`
-   (then delete `~/.config/systemd/user/takeout-sync.*`), or `crontab -e` and delete the line
-   marked `# media_backup takeout-sync`.
-2. **Use the same folders.** Give `setup-container.sh` the library and download folders you used
-   before. The container then carries on from the same import history and skips everything
-   already backed up.
-3. **Keep your Google Drive connection** instead of signing in again: after creating the
-   container, copy rclone's config into its `/config` folder and restart it. On Unraid:
-
-   ```bash
-   cp /boot/config/rclone/rclone.conf /mnt/user/appdata/media-backup/config/rclone/rclone.conf && docker restart media-backup
-   ```
-
-   If that file doesn't exist, the connection is in `~/.config/rclone/rclone.conf` instead.
-4. **Tidy up (optional).** The old settings file (`/boot/config/media_backup/` on Unraid,
-   `~/.config/media_backup/` elsewhere) and the `.media_backup_library` file in your library are no
-   longer used and can be deleted. Don't use `install.sh` from an older copy of the code: it no
-   longer matches the scripts.
-
 ## Everyday use
 
 | Command | What it does |
