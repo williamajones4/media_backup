@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# Never read the real settings file of the machine running the tests.
+os.environ["MEDIA_BACKUP_CONFIG"] = os.path.join(tempfile.gettempdir(), "media_backup-tests-no-config.json")
 import takeout_sync as ts  # noqa: E402
 
 # A stand-in for rclone: "remote" paths are folders on local disk.

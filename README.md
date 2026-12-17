@@ -33,9 +33,10 @@ flowchart LR
 |---|---|
 | `gphotos_backup.py` | Reads Takeout archives, matches each photo with its metadata, and copies it into `YYYY/MM/` folders. Skips duplicates and records albums in a manifest. Its `verify` command checks the library for missing or corrupt files, and `report` tells you what is safe to delete from Google Photos. |
 | `takeout_sync.py` | Uses rclone to find complete Takeout exports on Google Drive, downloads them, runs the import, and cleans up. Its `status` command works out your Takeout schedule. |
-| `contrib/takeout-sync.service`, `.timer` | systemd units that run the sync every hour. |
+| `media_config.py` | Reads and writes the settings file that `./install.sh --setup` creates, which holds your folders and options. |
+| `contrib/takeout-sync.service`, `.timer` | Example systemd units for running the sync every hour. `./install.sh --setup` installs its own version for you. |
 | `tests/` | Unit tests for both scripts (`python3 -m unittest discover -s tests`). |
-| `install.sh` | Installs rclone and exiftool with your system's package manager. |
+| `install.sh` | Installs rclone and exiftool, then asks where your library and downloads go and sets up the hourly sync. |
 | `requirements.txt` | Lists what's needed. It contains no pip packages (see below). |
 
 ## Requirements
@@ -54,11 +55,75 @@ what it will install, and asks before installing anything:
 ```
 
 It supports apt (Debian/Ubuntu), dnf (Fedora), pacman (Arch), zypper (openSUSE) and Homebrew (macOS).
+After installing, it offers to run the folder setup described next.
 Other options: `./install.sh --check` only reports what's installed, including whether rclone is connected to Google Drive. `--rclone-guide` prints the answers for `rclone config`. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
 
 There are **no Python packages to install**. Both scripts use only Python's standard library, so
 `pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own
 also works on Windows. `takeout_sync.py` needs Linux or macOS.
+
+## Choosing your folders (`./install.sh --setup`)
+
+Setup asks a few questions, saves the answers, and turns on the hourly sync:
+
+```bash
+./install.sh --setup
+```
+
+1. **Photo library folder:** where photos end up, sorted into `YYYY/MM/`. This is the folder you point Plex at.
+2. **Download folder:** where Takeout archives wait while they're imported. It needs room for one full export,
+   and it can't be inside the library.
+3. **Google Drive folder** that Takeout delivers to, such as `gdrive:Takeout`.
+4. **Options:** whether to delete archives from Drive after importing, whether Plex will show the library
+   (this turns on `--live-videos separate` and `--write-exif`), and whether to recreate albums as `Albums/` links.
+5. **Hourly sync:** installs a systemd timer if your system has one, otherwise a crontab entry. On a NAS without either,
+   it prints the command to add to the NAS's own task scheduler.
+
+For each folder, setup creates it if needed, checks you can write to it, and shows the free space.
+It also warns if the folder is on a separate or network drive. Run setup again any time to change
+something: your previous answers are the defaults. Run it as your normal user, not with `sudo`.
+
+The answers are saved to `~/.config/media_backup/config.json`. Both scripts use them as defaults,
+so these are all you need once setup is done:
+
+```bash
+python3 takeout_sync.py sync
+```
+
+```bash
+python3 gphotos_backup.py import ~/Downloads/takeout-*.zip
+```
+
+```bash
+python3 gphotos_backup.py report --verify
+```
+
+Command-line options still override the settings, for example `--dest /other/folder` or
+`--no-delete-remote`. To view or change a single setting:
+
+```bash
+python3 media_config.py show
+```
+
+```bash
+python3 media_config.py set write_exif=true
+```
+
+**Drives that aren't always mounted.** Setup puts a `.media_backup_library` marker file in the library
+folder. If the library comes from your settings and the marker is missing, the scripts stop with an
+error instead of importing. If the download folder from your settings doesn't exist, the sync stops too.
+Without these checks, a USB disk or network share that wasn't mounted would leave an empty folder behind,
+and the backup would quietly fill your main disk. If you move the library, recreate the marker with
+`python3 media_config.py mark-library /new/path`.
+
+Setup can also run without questions, which is handy on a NAS:
+
+```bash
+./install.sh -y --setup --dest=/volume1/photos --staging=/volume1/takeout-staging \
+    --remote=gdrive:Takeout --plex --schedule
+```
+
+Any question not answered with an option takes its default.
 
 ## Google Photos → local disk (`gphotos_backup.py`)
 
@@ -304,6 +369,14 @@ rclone lsf gdrive:Takeout
 
 ### 3. Run it
 
+After `./install.sh --setup`, this is all it takes:
+
+```bash
+python3 takeout_sync.py sync --dry-run
+```
+
+Without saved settings, give the folders yourself:
+
 ```bash
 python3 takeout_sync.py sync --remote gdrive:Takeout --staging ~/takeout-staging \
     --dest /mnt/backup/photos --delete-remote --dry-run
@@ -328,7 +401,12 @@ Google has no API for reading your Takeout schedule, so the script polls instead
 Listing a Drive folder is cheap, so running hourly is fine, and each export is
 imported within a couple of hours of Google finishing it.
 
-systemd (Linux), using the units in `contrib/`:
+**The easy way:** `./install.sh --setup` installs and starts the hourly schedule for you. It uses
+a systemd timer if your system has one, otherwise a crontab entry. It also offers to keep the
+schedule running after you log out.
+
+To set it up by hand instead, edit the paths in `contrib/takeout-sync.service`, or remove the
+options from its `ExecStart` line if you've saved settings, then:
 
 ```bash
 mkdir -p ~/.config/systemd/user && cp contrib/takeout-sync.* ~/.config/systemd/user/
@@ -344,7 +422,7 @@ loginctl enable-linger "$USER"
 
 The last command keeps the timer running when you're logged out. Logs: `journalctl --user -u takeout-sync`.
 
-cron (Linux or macOS), via `crontab -e`:
+Or with cron (Linux or macOS), via `crontab -e`:
 
 ```
 17 * * * * /usr/bin/python3 $HOME/media_backup/takeout_sync.py sync --remote gdrive:Takeout --staging $HOME/takeout-staging --dest /mnt/backup/photos --delete-remote >> $HOME/takeout-sync.log 2>&1

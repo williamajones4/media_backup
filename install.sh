@@ -9,6 +9,11 @@
 #   ./install.sh --no-rclone   skip rclone (only needed for takeout_sync.py)
 #   ./install.sh --rclone-guide  print the answers for 'rclone config' and exit
 #       add --headless or --desktop to override the browser detection
+#   ./install.sh --setup       choose the library and download folders and
+#                              set up the hourly sync (asked after installing too)
+#       answers can be given up front: --dest=DIR --staging=DIR --remote=NAME:PATH
+#       --plex / --no-plex   --schedule / --no-schedule; with -y the rest
+#       use their defaults
 #
 # Supports apt (Debian/Ubuntu), dnf (Fedora/RHEL), pacman (Arch),
 # zypper (openSUSE) and Homebrew (macOS).
@@ -21,8 +26,16 @@ WANT_RCLONE=1
 WANT_EXIFTOOL=1
 GUIDE_ONLY=0
 FORCE_MODE=""
+SETUP_ONLY=0
+OPT_DEST=""
+OPT_STAGING=""
+OPT_REMOTE=""
+OPT_PLEX=""        # yes | no | "" (ask)
+OPT_SCHEDULE=""    # yes | no | "" (ask)
 
-usage() { sed -n '2,15s/^# \{0,1\}//p' "$0"; }
+REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+usage() { sed -n '2,21s/^# \{0,1\}//p' "$0"; }
 
 for arg in "$@"; do
     case "$arg" in
@@ -33,6 +46,14 @@ for arg in "$@"; do
         --rclone-guide) GUIDE_ONLY=1 ;;
         --headless) FORCE_MODE=headless ;;
         --desktop) FORCE_MODE=desktop ;;
+        --setup) SETUP_ONLY=1 ;;
+        --dest=*) OPT_DEST=${arg#*=} ;;
+        --staging=*) OPT_STAGING=${arg#*=} ;;
+        --remote=*) OPT_REMOTE=${arg#*=} ;;
+        --plex) OPT_PLEX=yes ;;
+        --no-plex) OPT_PLEX=no ;;
+        --schedule) OPT_SCHEDULE=yes ;;
+        --no-schedule) OPT_SCHEDULE=no ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
     esac
@@ -171,6 +192,299 @@ check_drive_connection() {
     fi
 }
 
+# ---------------------------------------------------------------- Folder setup
+
+# True when we may ask questions: not -y, input is a terminal, and the current
+# question wasn't already answered with an option (PRESET=1).
+interactive() { [ "$ASSUME_YES" != 1 ] && [ -t 0 ] && [ -z "${PRESET:-}" ]; }
+
+# ask VAR "Question" "default": read an answer, or take the default.
+ask() {
+    local __var=$1 question=$2 default=$3 reply=""
+    if interactive; then
+        read -r -p "$question [$default]: " reply || reply=""
+        printf -v "$__var" '%s' "${reply:-$default}"
+    else
+        printf -v "$__var" '%s' "$default"
+        echo "$question: $default"
+    fi
+}
+
+# ask_yn VAR "Question" yes|no: sets VAR to yes or no.
+ask_yn() {
+    local __var=$1 question=$2 default=$3 reply="" hint
+    if [ "$default" = yes ]; then hint="Y/n"; else hint="y/N"; fi
+    if interactive; then
+        while true; do
+            read -r -p "$question [$hint] " reply || reply=""
+            case "${reply:-$default}" in
+                [yY]*) printf -v "$__var" yes; return 0 ;;
+                [nN]*) printf -v "$__var" no; return 0 ;;
+            esac
+        done
+    else
+        printf -v "$__var" '%s' "$default"
+        echo "$question $default"
+    fi
+}
+
+abspath() { python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$1"; }
+cfg_get() { python3 "$REPO_DIR/media_config.py" get "$1" 2>/dev/null || true; }
+free_space() { df -Ph "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+
+# Warn when DIR is on a separately mounted or network drive.
+warn_separate_drive() {
+    local dir=$1 role=$2 mnt home_mnt fstype=""
+    mnt=$(df -P "$dir" 2>/dev/null | awk 'NR==2 {print $6}')
+    home_mnt=$(df -P "$HOME" 2>/dev/null | awk 'NR==2 {print $6}')
+    if [ "$(uname -s)" = Linux ]; then fstype=$(stat -f -c %T "$dir" 2>/dev/null || true); fi
+    case "$fstype" in nfs*|cifs|smb*|fuse*|sshfs) ;; *) fstype="" ;; esac
+    if [ -n "$fstype" ] || { [ -n "$mnt" ] && [ "$mnt" != / ] && [ "$mnt" != "$home_mnt" ]; }; then
+        echo "  ! This is on a separate ${fstype:+network }drive, mounted at $mnt."
+        if [ "$role" = library ]; then
+            echo "    A marker file is put in the library. If the drive isn't mounted when the"
+            echo "    sync runs, the sync stops with an error instead of filling your main disk."
+        else
+            echo "    If the drive isn't mounted when the sync runs, the sync stops with an error."
+        fi
+    fi
+}
+
+# setup_folder VAR "Label" default role [other-folder]: ask for a folder until
+# it is usable. The library and download folders must not contain each other.
+setup_folder() {
+    local __var=$1 label=$2 default=$3 role=$4 other=${5:-} dir create tmp
+    while true; do
+        ask dir "$label" "$default"
+        dir=$(abspath "$dir")
+        if [ -n "$other" ]; then
+            case "$dir/" in "$other/"*)
+                echo "  $BAD this can't be the library folder or inside it."
+                interactive || return 1; continue ;;
+            esac
+            case "$other/" in "$dir/"*)
+                echo "  $BAD the library can't be inside this folder."
+                interactive || return 1; continue ;;
+            esac
+        fi
+        if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+            echo "  $BAD $dir exists but is not a folder."
+            interactive || return 1; continue
+        fi
+        if [ ! -d "$dir" ]; then
+            ask_yn create "  $dir doesn't exist yet. Create it?" yes
+            if [ "$create" != yes ]; then interactive || return 1; continue; fi
+            if ! mkdir -p "$dir" 2>/dev/null; then
+                echo "  $BAD couldn't create $dir (no permission?)."
+                interactive || return 1; continue
+            fi
+        fi
+        if ! tmp=$(mktemp "$dir/.write-test.XXXXXX" 2>/dev/null); then
+            echo "  $BAD you can't write to $dir."
+            interactive || return 1; continue
+        fi
+        rm -f "$tmp"
+        echo "  $OK $dir ($(free_space "$dir") free)"
+        warn_separate_drive "$dir" "$role"
+        printf -v "$__var" '%s' "$dir"
+        return 0
+    done
+}
+
+# Can the library folder hold symbolic links (for Albums/)?
+supports_symlinks() {
+    local dir=$1 ok=1
+    ln -s . "$dir/.symlink-test.$$" 2>/dev/null && ok=0
+    rm -f "$dir/.symlink-test.$$"
+    return $ok
+}
+
+remote_scope() {   # rclone scope of a remote such as gdrive:Takeout
+    { rclone_as_user config show "${1%%:*}" 2>/dev/null || true; } \
+        | awk -F' = ' '$1 == "scope" {print $2}'
+}
+
+run_setup() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        echo "Folder setup saves settings for the user that runs the sync, so run it"
+        echo "without sudo:  ./install.sh --setup"
+        return 1
+    fi
+    local dest staging remote delete="no" plex="no" write_exif="no" live="keep"
+    local albums="none" answer schedule default first scope
+
+    echo
+    echo "${B}Folder setup${N}"
+    echo "Settings are saved to $(python3 "$REPO_DIR/media_config.py" path)."
+    echo "Both scripts use them, so you won't need --dest or --staging."
+
+    echo
+    echo "1. The photo library: where your photos end up, sorted into year/month"
+    echo "   folders. Point Plex at this folder. It needs room for your whole library."
+    default=${OPT_DEST:-$(cfg_get dest)}
+    PRESET=${OPT_DEST:+1} setup_folder dest "Photo library folder" \
+        "${default:-$HOME/GooglePhotosBackup}" library || return 1
+
+    echo
+    echo "2. The download folder: Takeout archives wait here while they're imported,"
+    echo "   then get deleted. It needs room for one full export (often 10-100+ GB)."
+    default=${OPT_STAGING:-$(cfg_get staging)}
+    PRESET=${OPT_STAGING:+1} setup_folder staging "Download folder" \
+        "${default:-$HOME/takeout-staging}" staging "$dest" || return 1
+
+    echo
+    echo "3. The Google Drive folder Takeout delivers to (rclone name:folder)."
+    first=$(drive_remotes | head -n1)
+    default=${OPT_REMOTE:-$(cfg_get remote)}
+    PRESET=${OPT_REMOTE:+1} ask remote "Drive folder" "${default:-${first:-gdrive}:Takeout}"
+    if [ "$WANT_RCLONE" = 1 ] && command -v rclone >/dev/null 2>&1 \
+            && ! drive_remotes | grep -qx "${remote%%:*}"; then
+        echo "  ! rclone has no Google Drive connection called '${remote%%:*}' yet."
+        echo "    Create it with that name (./install.sh --rclone-guide shows how)."
+    fi
+
+    echo
+    echo "4. Options"
+    scope=$(remote_scope "$remote")
+    default=yes
+    if [ "$scope" = drive.readonly ]; then
+        echo "  ! '${remote%%:*}' has read-only access, so it can't delete from Drive."
+        default=no
+    elif [ "$(cfg_get delete_remote)" = false ]; then
+        default=no
+    fi
+    ask_yn delete "Delete archives from Google Drive once they're imported (frees Drive space)?" "$default"
+
+    if [ -n "$OPT_PLEX" ]; then
+        plex=$OPT_PLEX
+    else
+        default=no; [ "$(cfg_get live_videos)" = separate ] && default=yes
+        ask_yn plex "Will Plex show this library?" "$default"
+    fi
+    if [ "$plex" = yes ]; then
+        live=separate
+        if command -v exiftool >/dev/null 2>&1; then
+            write_exif=yes
+        else
+            echo "  ! exiftool isn't installed, so photos without a built-in date may show on"
+            echo "    the wrong day in Plex. Install it (./install.sh) and run setup again."
+        fi
+        echo "  Live Photo clips go to LivePhotos/, which Plex skips."
+    elif command -v exiftool >/dev/null 2>&1; then
+        default=no; [ "$(cfg_get write_exif)" = true ] && default=yes
+        ask_yn write_exif "Write the date and location into files that don't have them?" "$default"
+    fi
+
+    if supports_symlinks "$dest"; then
+        default=yes; [ "$(cfg_get album_links)" = none ] && default=no
+        ask_yn answer "Recreate your Google albums as folders of links under Albums/?" "$default"
+        [ "$answer" = yes ] && albums=symlink
+    else
+        echo "  ! The library's drive can't hold links, so albums won't be recreated as folders"
+        echo "    (they are still recorded in the library's database)."
+    fi
+
+    python3 "$REPO_DIR/media_config.py" set "dest=$dest" "staging=$staging" "remote=$remote" \
+        "delete_remote=$delete" "write_exif=$write_exif" "live_videos=$live" \
+        "album_links=$albums" >/dev/null
+    python3 "$REPO_DIR/media_config.py" mark-library "$dest"
+    echo
+    echo "$OK Settings saved:"
+    python3 "$REPO_DIR/media_config.py" show | sed 's/^/    /'
+
+    echo
+    echo "5. Automatic sync"
+    if [ -n "$OPT_SCHEDULE" ]; then schedule=$OPT_SCHEDULE; else
+        ask_yn schedule "Check Google Drive for new exports every hour?" yes
+    fi
+    [ "$schedule" = yes ] && install_schedule
+
+    echo
+    echo "Done. Useful commands:"
+    echo "  python3 $REPO_DIR/takeout_sync.py sync --dry-run   see what the next sync would do"
+    echo "  python3 $REPO_DIR/takeout_sync.py status           your Takeout schedule"
+    echo "  python3 $REPO_DIR/gphotos_backup.py import ~/Downloads/takeout-*.zip"
+    echo "                                                     import archives you downloaded"
+    echo "  python3 $REPO_DIR/gphotos_backup.py report --verify   what's safe to delete from Google"
+}
+
+install_schedule() {
+    local py rclone_dir unit_dir path_env linger
+    py=$(command -v python3)
+    rclone_dir=$(dirname "$(command -v rclone 2>/dev/null || echo /usr/bin/rclone)")
+    path_env="$rclone_dir:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+        mkdir -p "$unit_dir"
+        [ -e "$unit_dir/takeout-sync.service" ] && echo "  Replacing your existing takeout-sync.service."
+        cat > "$unit_dir/takeout-sync.service" <<EOF
+# Created by $REPO_DIR/install.sh --setup.
+# Settings live in $(python3 "$REPO_DIR/media_config.py" path); run --setup again to change them.
+[Unit]
+Description=Pull Google Takeout exports from Drive into the local photo backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=$path_env
+ExecStart="$py" "$REPO_DIR/takeout_sync.py" sync
+Nice=10
+IOSchedulingClass=idle
+EOF
+        cp "$REPO_DIR/contrib/takeout-sync.timer" "$unit_dir/takeout-sync.timer"
+        systemctl --user daemon-reload
+        systemctl --user enable --now takeout-sync.timer
+        echo "  $OK Hourly sync installed as a systemd timer."
+        echo "    Logs: journalctl --user -u takeout-sync    Stop: systemctl --user disable --now takeout-sync.timer"
+        if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
+            ask_yn linger "  Keep syncing while you're logged out?" yes
+            if [ "$linger" = yes ]; then
+                if loginctl enable-linger "$USER" 2>/dev/null \
+                        || { interactive && sudo loginctl enable-linger "$USER"; }; then
+                    echo "  $OK It will keep running after you log out."
+                else
+                    echo "  ! Couldn't turn that on. Run: sudo loginctl enable-linger $USER"
+                fi
+            fi
+        fi
+    elif command -v crontab >/dev/null 2>&1; then
+        local tag="# media_backup takeout-sync" line
+        line="17 * * * * PATH='$path_env' '$py' '$REPO_DIR/takeout_sync.py' sync >> '$HOME/takeout-sync.log' 2>&1 $tag"
+        line=${line//%/\\%}   # cron treats % specially
+        { crontab -l 2>/dev/null | grep -vF "$tag" || true; echo "$line"; } | crontab -
+        echo "  $OK Hourly sync added to your crontab (17 minutes past each hour)."
+        echo "    Log: ~/takeout-sync.log    Remove it with: crontab -e"
+        if [ "$(uname -s)" = Darwin ]; then
+            echo "  ! On macOS, cron may need Full Disk Access to reach external drives:"
+            echo "    System Settings > Privacy & Security > Full Disk Access > add /usr/sbin/cron"
+        fi
+    else
+        echo "  ! No systemd user session or cron found here. Run this every hour with your"
+        echo "    system's scheduler (on a NAS, usually its Task Scheduler page):"
+        echo "      \"$py\" \"$REPO_DIR/takeout_sync.py\" sync"
+    fi
+}
+
+# After installing: run setup if no folders are saved yet.
+offer_setup() {
+    if [ -n "$OPT_DEST$OPT_STAGING$OPT_REMOTE$OPT_PLEX$OPT_SCHEDULE" ]; then
+        run_setup; return
+    fi
+    if [ -n "$(cfg_get dest)" ]; then
+        echo "$OK Photo library: $(cfg_get dest)  (change with ./install.sh --setup)"
+        return 0
+    fi
+    if interactive; then
+        local go
+        echo
+        ask_yn go "Choose your photo library folder and set up the hourly sync now?" yes
+        if [ "$go" = yes ]; then run_setup; return; fi
+    fi
+    echo "Next: choose your folders with ./install.sh --setup"
+}
+
 if [ "$GUIDE_ONLY" = 1 ]; then
     print_rclone_guide
     exit 0
@@ -188,6 +502,12 @@ if command -v python3 >/dev/null 2>&1; then
     fi
 else
     echo "$BAD python3 not found; install Python 3.9 or newer"
+fi
+
+if [ "$SETUP_ONLY" = 1 ]; then
+    [ "$python_ok" = 1 ] || exit 1
+    run_setup
+    exit $?
 fi
 
 # ---------------------------------------------------------------- Tools
@@ -210,13 +530,23 @@ report_tool exiftool "$WANT_EXIFTOOL" exiftool -ver
 if [ "$CHECK_ONLY" = 1 ]; then
     drive_ok=0
     check_drive_connection && drive_ok=1
-    [ "$python_ok" = 1 ] && [ ${#missing[@]} -eq 0 ] && [ "$drive_ok" = 1 ] && exit 0 || exit 1
+    folders_ok=0
+    if [ "$python_ok" = 1 ] && [ -n "$(cfg_get dest)" ]; then
+        echo "$OK Photo library: $(cfg_get dest)"
+        folders_ok=1
+    else
+        echo "$BAD No photo library folder chosen yet (./install.sh --setup)"
+    fi
+    [ "$python_ok" = 1 ] && [ ${#missing[@]} -eq 0 ] && [ "$drive_ok" = 1 ] \
+        && [ "$folders_ok" = 1 ] && exit 0 || exit 1
 fi
 
 if [ ${#missing[@]} -eq 0 ]; then
     echo "Everything needed is installed."
     check_drive_connection || true
-    [ "$python_ok" = 1 ] && exit 0 || exit 1
+    [ "$python_ok" = 1 ] || exit 1
+    offer_setup
+    exit $?
 fi
 
 # ---------------------------------------------------------------- Package manager
@@ -304,5 +634,5 @@ for tool in "${missing[@]}"; do
     fi
 done
 check_drive_connection || true
-
-[ "$failed" = 0 ] && [ "$python_ok" = 1 ]
+[ "$failed" = 0 ] && [ "$python_ok" = 1 ] || exit 1
+offer_setup
