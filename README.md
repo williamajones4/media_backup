@@ -31,7 +31,7 @@ flowchart LR
 
 | File | What it does |
 |---|---|
-| `gphotos_backup.py` | Reads Takeout archives, matches each photo with its metadata, and copies it into `YYYY/MM/` folders. Skips duplicates and records albums in a manifest. Its `verify` command checks the library for missing or corrupt files. |
+| `gphotos_backup.py` | Reads Takeout archives, matches each photo with its metadata, and copies it into `YYYY/MM/` folders. Skips duplicates and records albums in a manifest. Its `verify` command checks the library for missing or corrupt files, and `report` tells you what is safe to delete from Google Photos. |
 | `takeout_sync.py` | Uses rclone to find complete Takeout exports on Google Drive, downloads them, runs the import, and cleans up. Its `status` command works out your Takeout schedule. |
 | `contrib/takeout-sync.service`, `.timer` | systemd units that run the sync every hour. |
 | `tests/` | Unit tests for both scripts (`python3 -m unittest discover -s tests`). |
@@ -69,7 +69,9 @@ Preview first with `--dry-run -v`. Result:
   2019/07/IMG_1234.jpg.json     Google's original metadata (date, GPS, description…)
   unknown-date/…                files with no date in the metadata or file name
   Albums/Holiday/IMG_1234.jpg   only with --album-links symlink|hardlink
-  .gphotos_backup.sqlite        manifest: hashes, dates, album membership
+  LivePhotos/2019/07/IMG_1234.MP4  Live Photo clips, only with --live-videos separate
+  .gphotos_backup.sqlite        manifest: hashes, dates, albums, import history
+  .plexignore                   tells Plex to skip Albums/ and LivePhotos/
 ```
 
 What it handles for you:
@@ -88,6 +90,8 @@ Options:
 |---|---|
 | `--album-links symlink\|hardlink` | Recreate albums under `Albums/` without using extra space |
 | `--write-exif` | Use [exiftool](https://exiftool.org) to add a date or GPS tag where the file has none, so other photo apps can read them |
+| `--live-videos keep\|separate\|skip` | Live Photo motion clips: keep them next to the photo (default), move them to `LivePhotos/`, or don't import them. `skip` makes `report` refuse to call anything safe to delete |
+| `--no-plexignore` | Don't create `.plexignore`. It's created only if missing, and never overwritten |
 | `--no-json` | Don't keep the `.json` metadata next to each file |
 | `--dry-run -v` | Show where each file would go without copying anything |
 
@@ -99,7 +103,8 @@ photo is copied.
 
 ```mermaid
 flowchart TD
-    SRC["Takeout sources<br/>.zip / .tgz / extracted folders"] --> B
+    SRC["Takeout sources<br/>.zip / .tgz / extracted folders"] --> PI["Create .plexignore if missing<br/>start an import_run record"]
+    PI --> B
 
     subgraph P1["Pass 1: index the metadata"]
         B["Open every .json in every archive"] --> C{"Has title and<br/>photoTakenTime?"}
@@ -110,9 +115,11 @@ flowchart TD
     D --> E
     subgraph P2["Pass 2: each photo or video"]
         E{"In Trash / Bin?"} -->|yes| X2["Skip<br/>unless --include-trash"]
-        E -->|no| F["Find its sidecar<br/>handles .supplemental-metadata,<br/>51-char truncation, IMG(1).jpg,<br/>-edited, Live Photo videos"]
+        E -->|no| LV{"Live Photo clip?<br/>short MOV/MP4 named<br/>like a HEIC/JPG"}
+        LV -->|"yes + --live-videos skip"| X3["Skip, count it"]
+        LV -->|"no, or keep / separate"| F["Find its sidecar<br/>handles .supplemental-metadata,<br/>51-char truncation, IMG(1).jpg,<br/>-edited, Live Photo videos"]
         F --> G{"Date in sidecar?"}
-        G -->|yes| H["Target folder YYYY/MM"]
+        G -->|yes| H["Target folder YYYY/MM<br/>LivePhotos/YYYY/MM for clips<br/>with --live-videos separate"]
         G -->|no| I{"Date in file name?<br/>IMG_20190704_153000.jpg"}
         I -->|yes| H
         I -->|no| J["Target folder unknown-date/"]
@@ -126,9 +133,10 @@ flowchart TD
         Q --> R["Insert row into manifest"]
         M --> S["Record album membership<br/>if the folder is an album"]
         R --> S
+        S --> RM["Record that this export<br/>contained the item (run_media)"]
     end
 
-    S --> T["--album-links: build Albums/ links"]
+    RM --> T["--album-links: build Albums/ links"]
     T --> U["Print summary"]
 ```
 
@@ -138,6 +146,8 @@ The manifest, `.gphotos_backup.sqlite`, is what makes re-runs incremental and le
 |---|---|---|
 | `media` | `sha256`, `file_sha256`, `path`, `original_name`, `taken`, `date_source`, `size`, `source`, `added` | One row per unique photo. `sha256` is the hash of the bytes Google exported and is used to spot duplicates. `file_sha256` is the hash of the stored file, which differs after `--write-exif`. `verify` checks it. |
 | `album` | `sha256`, `album` | Which albums each photo was in (folders other than `Photos from YYYY`). Used for `--album-links`. |
+| `import_run` | `started`, `finished`, `export_time`, `sources`, `seen`, `copied`, `duplicates`, `skipped_live`, `errors` | One row per import. `export_time` comes from the `takeout-YYYYMMDDTHHMMSSZ` archive name, and is empty for archives you renamed or folders you extracted. |
+| `run_media` | `run_id`, `sha256` | Exactly which items each import's export contained, including ones already backed up. `report` uses it to prove what was in Google Photos at export time. |
 
 `verify` re-hashes every file listed in `media` and reports any that are **MISSING** or **CORRUPT**.
 
@@ -148,6 +158,86 @@ python3 gphotos_backup.py verify --dest /mnt/backup/photos
 ```
 
 Re-hashes every file and reports any that are missing or corrupt.
+
+### 4. Using it with Plex
+
+Point a Plex **Photos** library at your `--dest` folder. You can then browse it by year and month,
+and Plex plays the videos too. For the best results, import with:
+
+```bash
+python3 gphotos_backup.py import ~/Downloads/takeout-*.zip --dest /mnt/backup/photos \
+    --write-exif --live-videos separate
+```
+
+- **`--write-exif`:** Plex's timeline uses the date stored *inside* each file (EXIF), not the file's date
+  on disk or its folder. Camera and phone photos usually have it already. Screenshots, saved images,
+  PNGs and some videos often don't, and Plex would show them on the wrong day. This option copies Google's
+  date and location into those files only, and needs [exiftool](https://exiftool.org) installed.
+- **`--live-videos separate`:** Takeout exports each iPhone Live Photo as a still photo plus a 2–3 second
+  clip, and Plex would list each clip as its own video. This option moves the clips to `LivePhotos/`,
+  which Plex skips, so they're still backed up but don't clutter Plex.
+- **`.plexignore`:** created automatically the first time you import. It tells Plex to skip `Albums/`,
+  where the `--album-links` links would make every album photo appear twice, and `LivePhotos/`.
+  If the file already exists, it's left alone. Delete a line from it if you do want Plex to show that folder.
+- The `.json` files and `.gphotos_backup.sqlite` aren't photos or videos, so Plex ignores them.
+- Make sure the account Plex runs as can read the folder. HEIC photos need a recent Plex version.
+
+### 5. Freeing up space in Google Photos
+
+No Google API can delete photos, so deleting from Google Photos is always done by hand.
+The `report` command tells you exactly what's safe to delete first:
+
+```bash
+python3 gphotos_backup.py report --dest /mnt/backup/photos --verify --csv ~/backed-up.csv
+```
+
+```
+Integrity:       verified now, no problems
+Latest export:   started 2026-12-01 08:00, imported 2026-12-01 10:47, 8,375 items, 0 errors
+                 8,375 of the 8,402 items in your backup were in this export
+
+Month          Photos  Videos  Live       Size  In export  Safe to delete
+2025-07           212       9    31    1.9 GiB        252  yes
+2026-11           140       6    18    1.2 GiB        164  up to 2026-11-24
+unknown-date       12       0     0   20.1 MiB         12  see note
+
+Verdict: items TAKEN BEFORE 2026-11-24 that were in Google Photos on 2026-12-01 are backed up and verified.
+```
+
+```mermaid
+flowchart TD
+    A["report --verify"] --> B{"Every file present<br/>and its hash matches?"}
+    B -->|no| N1["NOT SAFE<br/>restore or re-import the files"]
+    B -->|yes| C{"A Takeout export imported<br/>with 0 errors?"}
+    C -->|no| N2["NOT SAFE<br/>import an export first"]
+    C -->|yes| D{"Live Photo clips skipped<br/>with --live-videos skip?"}
+    D -->|yes| N3["NOT SAFE<br/>re-import with --live-videos separate"]
+    D -->|no| E["Cutoff = export date minus<br/>--margin-days (default 7)"]
+    E --> F["Per-month table<br/>optional CSV of every item"]
+    F --> G["Warnings: export over 70 days old,<br/>undated items, a newer export failed"]
+    G --> H["SAFE: delete items taken before the cutoff<br/>by hand, after the checklist"]
+```
+
+How it decides:
+
+- **Proof the items are backed up.** Each import records exactly which items that export contained.
+  If the most recent export imported with no errors, every item Google had on that date is in your backup.
+- **Proof the files are intact.** `--verify` re-reads every file and checks its hash. Without it, the verdict is always "not safe".
+- **The cutoff is a week before the export,** for photos that reached Google late, such as from a phone that was offline.
+  Change it with `--margin-days`.
+- **What the report can't know:** anything *added* to Google Photos after the export, even with an older date
+  (a scan, a shared photo). It reminds you of this. The safest routine is: run a fresh Takeout,
+  let it import, run the report, then delete.
+- **Items with no date** are listed separately. In Google Photos they appear under the day they were
+  uploaded, so a date range won't catch them.
+- **`--csv`** writes every backed-up item with its original file name and whether it's safe to delete.
+  You can search Google Photos by file name to double-check individual items.
+
+The command exits with status `0` only when it's safe to delete, so you can use it in scripts.
+
+Before deleting, keep a **second copy** of the library on another drive or a cloud backup,
+because afterwards it's the only copy. Deleting in Google Photos can also remove the photos from synced phones and shared albums.
+Deleted items sit in Trash for 60 days, and the space is freed when Trash is emptied.
 
 ## Automatic sync from Google Drive (`takeout_sync.py`)
 
@@ -185,7 +275,8 @@ python3 takeout_sync.py sync --remote gdrive:Takeout --staging ~/takeout-staging
     --dest /mnt/backup/photos --delete-remote --dry-run
 ```
 
-Drop `--dry-run` to do it for real. Each run:
+Drop `--dry-run` to do it for real. `--write-exif`, `--live-videos` and `--no-plexignore` work the same
+as for `gphotos_backup.py`, so for Plex add `--write-exif --live-videos separate`. Each run:
 
 1. Lists `takeout-*.zip|tgz` archives in the Drive folder and groups them by export.
 2. Skips exports already imported, and exports whose newest archive is under

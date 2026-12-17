@@ -266,7 +266,8 @@ def _sync_locked(args: argparse.Namespace, staging: Path) -> int:
             log(f"{tag}: importing into {args.dest}")
             stats = gphotos_backup.import_media(
                 archives, args.dest.expanduser(), include_trash=args.include_trash,
-                keep_json=args.keep_json, write_exif=args.write_exif)
+                keep_json=args.keep_json, write_exif=args.write_exif,
+                live_videos=args.live_videos, plexignore=args.plexignore)
             log(f"{tag}: {stats.seen} media, {stats.copied} new, "
                 f"{stats.duplicates} already backed up, {stats.errors} error(s)")
             if stats.errors:
@@ -348,6 +349,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     sp.add_argument("--write-exif", action="store_true")
     sp.add_argument("--include-trash", action="store_true")
     sp.add_argument("--no-json", dest="keep_json", action="store_false")
+    sp.add_argument("--live-videos", choices=["keep", "separate", "skip"], default="keep",
+                    help="Live Photo clips: keep beside the photo, put under LivePhotos/ "
+                         "(recommended for Plex), or skip")
+    sp.add_argument("--no-plexignore", dest="plexignore", action="store_false")
     sp.add_argument("--dry-run", action="store_true",
                     help="list what would be downloaded without downloading")
 

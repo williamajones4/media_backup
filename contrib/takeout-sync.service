@@ -11,6 +11,8 @@ ExecStart=/usr/bin/python3 %h/media_backup/takeout_sync.py sync \
     --remote gdrive:Takeout \
     --staging %h/takeout-staging \
     --dest /mnt/backup/photos \
-    --delete-remote --album-links symlink
+    --delete-remote --album-links symlink --live-videos separate
+# For Plex, also add --write-exif (needs exiftool installed) so photos without
+# an embedded date show up on the right day in Plex's timeline.
 Nice=10
 IOSchedulingClass=idle

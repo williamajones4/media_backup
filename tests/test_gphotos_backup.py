@@ -1,3 +1,5 @@
+import contextlib
+import csv
 import io
 import json
 import os
@@ -7,7 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -159,6 +161,161 @@ class ImportTests(unittest.TestCase):
         self.assertTrue(stored.exists())
         stored.write_bytes(b"bitrot")
         self.assertEqual(gb.verify(self.dest), 1)
+
+
+class PlexTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.dest = self.dir / "library"
+        self.zip = self.dir / "takeout-20261201T080000Z-001.zip"
+        with zipfile.ZipFile(self.zip, "w") as zf:
+            d = f"{ROOT}/Photos from 2026"
+            zf.writestr(f"{d}/IMG_1.HEIC", b"still")
+            zf.writestr(f"{d}/IMG_1.HEIC.json", sidecar("IMG_1.HEIC", ts(2026, 6, 1)))
+            zf.writestr(f"{d}/IMG_1.MP4", b"motion")          # Live Photo clip
+            zf.writestr(f"{d}/VID_2.MP4", b"real video")      # no matching still
+            zf.writestr(f"{d}/VID_2.MP4.json", sidecar("VID_2.MP4", ts(2026, 6, 2)))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_keep_is_default(self):
+        gb.import_media([self.zip], self.dest)
+        self.assertTrue((self.dest / "2026/06/IMG_1.MP4").exists())
+
+    def test_separate_moves_live_clips(self):
+        gb.import_media([self.zip], self.dest, live_videos="separate")
+        self.assertTrue((self.dest / "LivePhotos/2026/06/IMG_1.MP4").exists())
+        self.assertTrue((self.dest / "2026/06/IMG_1.HEIC").exists())
+        self.assertTrue((self.dest / "2026/06/VID_2.MP4").exists())
+
+    def test_skip_drops_live_clips(self):
+        stats = gb.import_media([self.zip], self.dest, live_videos="skip")
+        self.assertEqual(stats.skipped_live, 1)
+        self.assertFalse(list(self.dest.rglob("IMG_1.MP4")))
+
+    def test_large_clip_is_not_live(self):
+        entry = gb.Entry(gb.PurePosixPath("a/IMG_1.MOV"), gb.LIVE_VIDEO_MAX_BYTES + 1,
+                         lambda: None, "x")
+        self.assertFalse(gb.is_live_video(entry, {"a": {"img_1"}}))
+
+    def test_plexignore_created_once(self):
+        gb.import_media([self.zip], self.dest)
+        pi = self.dest / ".plexignore"
+        self.assertIn("Albums/*", pi.read_text())
+        self.assertIn("LivePhotos/*", pi.read_text())
+        pi.write_text("# mine\n")
+        gb.import_media([self.zip], self.dest)
+        self.assertEqual(pi.read_text(), "# mine\n")
+
+    def test_no_plexignore(self):
+        gb.import_media([self.zip], self.dest, plexignore=False)
+        self.assertFalse((self.dest / ".plexignore").exists())
+
+
+class ReportTests(unittest.TestCase):
+    EXPORT = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.dest = self.dir / "library"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def export(self, files, when=None):
+        when = when or self.EXPORT
+        path = self.dir / f"takeout-{when:%Y%m%dT%H%M%SZ}-001.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            for arc, data in files.items():
+                zf.writestr(f"{ROOT}/{arc}", data)
+        return path
+
+    def run_report(self, **kw):
+        out = io.StringIO()
+        kw.setdefault("now", (self.EXPORT + timedelta(days=1)).timestamp())
+        with contextlib.redirect_stdout(out):
+            code = gb.report(self.dest, **kw)
+        return code, out.getvalue()
+
+    def library(self):
+        return self.export({
+            "Photos from 2026/a.jpg": b"A",
+            "Photos from 2026/a.jpg.json": sidecar("a.jpg", ts(2026, 3, 5)),
+            "Photos from 2026/b.jpg": b"B",
+            "Photos from 2026/b.jpg.json": sidecar("b.jpg", ts(2026, 11, 28)),
+            "Photos from 2026/scan.png": b"S",           # no date at all
+        })
+
+    def test_export_time_recorded(self):
+        gb.import_media([self.library()], self.dest)
+        db = sqlite3.connect(self.dest / gb.DB_NAME)
+        (export_time, seen, errors), = db.execute(
+            "SELECT export_time, seen, errors FROM import_run")
+        self.assertEqual((export_time, seen, errors), (int(self.EXPORT.timestamp()), 3, 0))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM run_media").fetchone()[0], 3)
+        db.close()
+
+    def test_unverified_is_not_safe(self):
+        gb.import_media([self.library()], self.dest)
+        code, out = self.run_report()
+        self.assertEqual(code, 1)
+        self.assertIn("have not been verified", out)
+        self.assertIn("do NOT delete", out)
+
+    def test_verified_clean_export_is_safe(self):
+        gb.import_media([self.library()], self.dest)
+        csv_path = self.dir / "items.csv"
+        code, out = self.run_report(do_verify=True, csv_path=csv_path)
+        self.assertEqual(code, 0, out)
+        cutoff = datetime.fromtimestamp(self.EXPORT.timestamp() - 7 * 86400)
+        self.assertIn(f"TAKEN BEFORE {cutoff:%Y-%m-%d}", out)
+        self.assertRegex(out, r"2026-03 .* yes")
+        self.assertRegex(out, rf"2026-11 .* up to {cutoff:%Y-%m-%d}")
+        self.assertIn("unknown-date", out)
+        self.assertIn("have no date", out)
+        rows = list(csv.DictReader(open(csv_path)))
+        safe = {r["original_name"]: r["safe_to_delete"] for r in rows}
+        self.assertEqual(safe, {"a.jpg": "yes", "b.jpg": "no", "scan.png": "no"})
+
+    def test_corruption_is_not_safe(self):
+        gb.import_media([self.library()], self.dest)
+        next(self.dest.rglob("a.jpg")).write_bytes(b"rot")
+        code, out = self.run_report(do_verify=True)
+        self.assertEqual(code, 1)
+        self.assertIn("missing or corrupt", out)
+
+    def test_skipped_live_clips_are_not_safe(self):
+        z = self.export({
+            "Photos from 2026/IMG_1.HEIC": b"still",
+            "Photos from 2026/IMG_1.HEIC.json": sidecar("IMG_1.HEIC", ts(2026, 3, 5)),
+            "Photos from 2026/IMG_1.MOV": b"motion",
+        })
+        gb.import_media([z], self.dest, live_videos="skip")
+        code, out = self.run_report(do_verify=True)
+        self.assertEqual(code, 1)
+        self.assertIn("Live Photo clip(s) were skipped", out)
+
+    def test_stale_export_warns(self):
+        gb.import_media([self.library()], self.dest)
+        code, out = self.run_report(
+            do_verify=True, now=(self.EXPORT + timedelta(days=100)).timestamp())
+        self.assertIn("100 days old", out)
+
+    def test_manual_folder_import_does_not_count(self):
+        src = self.dir / "Takeout"
+        (src / "Google Photos" / "Photos from 2026").mkdir(parents=True)
+        (src / "Google Photos" / "Photos from 2026" / "p.jpg").write_bytes(b"P")
+        gb.import_media([src], self.dest)
+        code, out = self.run_report(do_verify=True)
+        self.assertEqual(code, 1)
+        self.assertIn("no Takeout export has been imported", out)
+
+    def test_missing_library(self):
+        code, out = self.run_report()
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":
