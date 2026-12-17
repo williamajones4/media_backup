@@ -55,9 +55,6 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import IO, Callable, Iterator, Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import media_config  # noqa: E402
-
 MEDIA_EXTS = {
     # images
     ".jpg", ".jpeg", ".jpe", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
@@ -360,15 +357,7 @@ class ExifTool:
     def __init__(self) -> None:
         exe = shutil.which("exiftool")
         if not exe:
-            try:
-                configured = media_config.load().get("exiftool")
-            except media_config.ConfigError:
-                configured = None
-            if configured and os.access(configured, os.X_OK):
-                exe = configured
-        if not exe:
-            raise SystemExit("--write-exif needs exiftool on PATH (https://exiftool.org), "
-                             "or its path saved with: python3 media_config.py set exiftool=PATH")
+            raise SystemExit("--write-exif needs exiftool on PATH (https://exiftool.org)")
         self.proc = subprocess.Popen(
             [exe, "-stay_open", "True", "-@", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -819,32 +808,26 @@ Items stay in Trash for 60 days; storage is freed when Trash is emptied.""")
 # --------------------------------------------------------------------------
 
 def main(argv: Optional[list[str]] = None) -> int:
-    try:
-        cfg = media_config.load()
-    except media_config.ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    dest_help = (f"backup library root (default: {cfg['dest']}, from settings)"
-                 if cfg.get("dest") else "backup library root")
+    dest_help = "backup library root"
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     imp = sub.add_parser("import", help="import Google Takeout archives or folders")
     imp.add_argument("sources", nargs="+", type=Path,
                      help="Takeout .zip/.tgz files and/or extracted Takeout folders")
-    imp.add_argument("--dest", type=Path, help=dest_help)
+    imp.add_argument("--dest", type=Path, required=True, help=dest_help)
     imp.add_argument("--include-trash", action="store_true",
                      help="also import items from the Trash/Bin folder")
     imp.add_argument("--no-json", dest="keep_json", action="store_false",
                      help="don't save Google's metadata JSON next to each file")
     imp.add_argument("--write-exif", action=argparse.BooleanOptionalAction,
-                     default=bool(cfg.get("write_exif", False)),
+                     default=False,
                      help="use exiftool to add missing date/GPS tags to the files")
     imp.add_argument("--album-links", choices=["none", "symlink", "hardlink"],
-                     default=cfg.get("album_links", "none"),
+                     default="none",
                      help="recreate albums under <dest>/Albums as links (default: none)")
     imp.add_argument("--live-videos", choices=["keep", "separate", "skip"],
-                     default=cfg.get("live_videos", "keep"),
+                     default="keep",
                      help="Live Photo motion clips: keep next to the photo (default), "
                           "put them under <dest>/LivePhotos (recommended for Plex), or skip")
     imp.add_argument("--no-plexignore", dest="plexignore", action="store_false",
@@ -854,10 +837,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     imp.add_argument("-v", "--verbose", action="store_true")
 
     ver = sub.add_parser("verify", help="re-hash the library and report missing/corrupt files")
-    ver.add_argument("--dest", type=Path, help=dest_help)
+    ver.add_argument("--dest", type=Path, required=True, help=dest_help)
 
     rep = sub.add_parser("report", help="show what is backed up and safe to delete from Google")
-    rep.add_argument("--dest", type=Path, help=dest_help)
+    rep.add_argument("--dest", type=Path, required=True, help=dest_help)
     rep.add_argument("--verify", action="store_true",
                      help="re-hash every file first (required for a 'safe' verdict)")
     rep.add_argument("--margin-days", type=int, default=7,
@@ -866,11 +849,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     rep.add_argument("--csv", type=Path, help="write every backed-up item to this CSV file")
 
     args = ap.parse_args(argv)
-    try:
-        args.dest = media_config.resolve_dest(args.dest, cfg)
-    except media_config.ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
 
     if args.cmd == "verify":
         return 1 if verify(args.dest) else 0

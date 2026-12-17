@@ -16,9 +16,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY gphotos_backup.py takeout_sync.py media_config.py install.sh /app/
+COPY gphotos_backup.py takeout_sync.py /app/
 COPY docker/media-backup /usr/local/bin/media-backup
-RUN chmod 755 /usr/local/bin/media-backup /app/install.sh
+RUN chmod 755 /usr/local/bin/media-backup
 
 # Settings (all can be changed with -e when creating the container):
 #   REMOTE                 rclone path of the Takeout folder
@@ -37,7 +37,6 @@ ENV REMOTE=gdrive:Takeout \
     PGID=100 \
     UMASK=002 \
     TZ=UTC \
-    MEDIA_BACKUP_CONFIG=/config/config.json \
     RCLONE_CONFIG=/config/rclone/rclone.conf \
     PYTHONUNBUFFERED=1
 

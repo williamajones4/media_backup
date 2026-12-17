@@ -20,14 +20,11 @@ PHOTOS_DIR=${PHOTOS_DIR:-/photos}
 STAGING_DIR=${STAGING_DIR:-/staging}
 IMPORT_DIR=${IMPORT_DIR:-/import}
 REQUIRE_MOUNTS=${REQUIRE_MOUNTS:-1}   # tests turn this off
-PUID=${PUID:-99}
-PGID=${PGID:-100}
-UMASK=${UMASK:-002}
-export MEDIA_BACKUP_CONFIG=${MEDIA_BACKUP_CONFIG:-$CONFIG_DIR/config.json}
+PUID=${PUID:-99} PGID=${PGID:-100}
+REMOTE=${REMOTE:-gdrive:Takeout}
 export RCLONE_CONFIG=${RCLONE_CONFIG:-$CONFIG_DIR/rclone/rclone.conf}
-export HOME=$CONFIG_DIR
-export PYTHONUNBUFFERED=1
-umask "$UMASK"
+export HOME=$CONFIG_DIR PYTHONUNBUFFERED=1
+umask "${UMASK:-002}"
 
 CONTAINER=${CONTAINER_NAME:-media-backup}
 EXEC="docker exec -it $CONTAINER media-backup"
@@ -44,7 +41,7 @@ as_user() {
     fi
 }
 
-bool() {   # normalise true/false-ish values
+bool() {
     case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in
         1|true|yes|y|on) echo true ;;
         0|false|no|n|off|"") echo false ;;
@@ -52,68 +49,52 @@ bool() {   # normalise true/false-ish values
     esac
 }
 
-check_folder() {   # dir, description
-    local dir=$1 what=$2
-    if [ "$REQUIRE_MOUNTS" = 1 ] && ! mountpoint -q "$dir"; then
-        die "$dir ($what) isn't mapped to a folder on the host. Without it, files would be
+# Options for the import, from the container's variables.
+PLEX=$(bool "${PLEX:-false}")
+WRITE_EXIF=$(bool "${WRITE_EXIF:-$PLEX}")
+LIVE_VIDEOS=${LIVE_VIDEOS:-$([ "$PLEX" = true ] && echo separate || echo keep)}
+IMPORT_OPTS=(--dest "$PHOTOS_DIR" --album-links "${ALBUM_LINKS:-symlink}" --live-videos "$LIVE_VIDEOS")
+[ "$WRITE_EXIF" = true ] && IMPORT_OPTS+=(--write-exif)
+SYNC_OPTS=(--staging "$STAGING_DIR" --remote "$REMOTE" "${IMPORT_OPTS[@]}")
+[ "$(bool "${DELETE_REMOTE:-false}")" = true ] && SYNC_OPTS+=(--delete-remote)
+
+check_mounted() {   # dir, description
+    if [ "$REQUIRE_MOUNTS" = 1 ] && ! mountpoint -q "$1"; then
+        die "$1 ($2) isn't mapped to a folder on the host. Without it, files would be
 written inside the container and lost when it is recreated. Map it with
--v /path/on/host:$dir (docker/setup-container.sh does this for you)."
-    fi
-    if ! as_user test -w "$dir"; then
-        die "user $PUID:$PGID can't write to $dir ($what). Fix the folder's owner on the
-host (e.g. chown -R $PUID:$PGID /path/on/host) or change PUID/PGID."
+-v /path/on/host:$1 (docker/setup-container.sh does this for you)."
     fi
 }
 
-# Write settings from the container's variables, and check the folders.
+check_writable() {   # dir, description
+    check_mounted "$1" "$2"
+    as_user test -w "$1" || die "user $PUID:$PGID can't write to $1 ($2). Fix the folder's owner
+on the host (e.g. chown -R $PUID:$PGID /path/on/host) or change PUID/PGID."
+}
+
 prepare() {
-    [ "$(id -u)" -eq 0 ] || [ "$(id -u)" = "$PUID" ] \
-        || die "run as root or as PUID $PUID"
-    if [ "$REQUIRE_MOUNTS" = 1 ] && ! mountpoint -q "$CONFIG_DIR"; then
-        die "$CONFIG_DIR isn't mapped to a folder on the host, so settings and the Google
-Drive connection would be lost when the container is recreated. Map it with
--v /path/on/host:$CONFIG_DIR (e.g. /mnt/user/appdata/media-backup)."
-    fi
+    check_mounted "$CONFIG_DIR" "settings and the Google Drive connection"
     mkdir -p "$CONFIG_DIR/rclone"
     if [ "$(id -u)" -eq 0 ]; then
         chown "$PUID:$PGID" "$CONFIG_DIR" "$CONFIG_DIR/rclone"
-        for f in "$MEDIA_BACKUP_CONFIG" "$RCLONE_CONFIG"; do
-            [ -e "$f" ] && chown "$PUID:$PGID" "$f"
-        done
+        [ ! -e "$RCLONE_CONFIG" ] || chown "$PUID:$PGID" "$RCLONE_CONFIG"
     fi
-    check_folder "$PHOTOS_DIR" "photo library"
-    check_folder "$STAGING_DIR" "download folder"
-
-    local plex live="keep" exif delete
-    plex=$(bool "${PLEX:-false}")
-    delete=$(bool "${DELETE_REMOTE:-false}")
-    exif=$(bool "${WRITE_EXIF:-$plex}")
-    [ "$plex" = true ] && live=separate
-    live=${LIVE_VIDEOS:-$live}
-    as_user python3 "$APP_DIR/media_config.py" set \
-        "dest=$PHOTOS_DIR" "staging=$STAGING_DIR" "remote=${REMOTE:-gdrive:Takeout}" \
-        "delete_remote=$delete" "write_exif=$exif" "live_videos=$live" \
-        "album_links=${ALBUM_LINKS:-symlink}" >/dev/null \
-        || die "invalid setting (see above)"
-    as_user python3 "$APP_DIR/media_config.py" mark-library "$PHOTOS_DIR"
+    check_writable "$PHOTOS_DIR" "photo library"
+    check_writable "$STAGING_DIR" "download folder"
 }
 
 drive_connected() {
-    as_user rclone listremotes --long 2>/dev/null \
-        | awk -v r="${REMOTE%%:*}:" '$1 == r {found=1} END {exit !found}'
-}
-
-not_connected_hint() {
-    log "Google Drive isn't connected yet (no rclone remote '${REMOTE%%:*}')."
-    log "Connect it from the host:  $EXEC guide   then   $EXEC rclone config"
+    as_user rclone listremotes 2>/dev/null | grep -qxF "${REMOTE%%:*}:"
 }
 
 run_sync() {
     if ! drive_connected; then
-        not_connected_hint
+        log "Google Drive isn't connected yet (no rclone remote '${REMOTE%%:*}')."
+        log "Connect it from the host:  $EXEC guide   then   $EXEC rclone config"
         return 0
     fi
-    as_user python3 "$APP_DIR/takeout_sync.py" sync "$@" || log "sync finished with problems (exit $?)"
+    as_user python3 "$APP_DIR/takeout_sync.py" sync "${SYNC_OPTS[@]}" "$@" \
+        || log "sync finished with problems (exit $?)"
 }
 
 cmd_daemon() {
@@ -121,8 +102,8 @@ cmd_daemon() {
     local interval=${SYNC_INTERVAL_MINUTES:-60}
     case "$interval" in ''|*[!0-9]*) die "SYNC_INTERVAL_MINUTES must be a whole number" ;; esac
     trap 'log "stopping"; exit 0' TERM INT
-    log "media-backup started: library $PHOTOS_DIR, downloads $STAGING_DIR, Drive ${REMOTE:-gdrive:Takeout}"
-    log "settings: $(as_user python3 "$APP_DIR/media_config.py" show | awk '{printf "%s=%s ", $1, $2}')"
+    log "media-backup started: library $PHOTOS_DIR, downloads $STAGING_DIR, Drive $REMOTE"
+    log "sync options: ${SYNC_OPTS[*]}"
     if [ "$interval" = 0 ]; then
         log "SYNC_INTERVAL_MINUTES=0: no automatic sync. Run: docker exec $CONTAINER media-backup sync"
         while true; do sleep 3600 & wait $!; done
@@ -145,11 +126,60 @@ cmd_import() {
 of downloaded archives to $IMPORT_DIR, or give file paths inside the container."
     fi
     # Share the sync's lock so an import and a sync never write at the same time.
-    as_user flock "$STAGING_DIR/.lock" python3 "$APP_DIR/gphotos_backup.py" import "${files[@]}"
+    as_user flock "$STAGING_DIR/.lock" \
+        python3 "$APP_DIR/gphotos_backup.py" import "${IMPORT_OPTS[@]}" "${files[@]}"
 }
 
 cmd_guide() {
-    MEDIA_BACKUP_RCLONE_CMD="$EXEC rclone" bash "$APP_DIR/install.sh" --rclone-guide --headless
+    cat <<EOF
+
+Connecting rclone to Google Drive
+
+Run this on the server's terminal (on Unraid: the >_ Terminal button):
+
+    $EXEC rclone config
+
+Answer its questions like this. Type the answer shown, and press Enter alone
+where it says "(blank)".
+
+  Question                                   Type
+  -----------------------------------------  ------------------------------
+  n/s/q>  (new remote, set password, quit)   n
+  name>                                      ${REMOTE%%:*}
+  Storage>  (long list of services)          drive
+  client_id>                                 (blank)
+  client_secret>                             (blank)
+  scope>                                     1   full access: needed for
+                                                 DELETE_REMOTE=true
+                                             2   read-only: if you will never
+                                                 delete from Drive
+                                             (not 3: it can't see Takeout's files)
+  service_account_file>                      (blank)
+  Edit advanced config?  y/n>                n
+  Use auto config?  y/n>                     n
+    (newer rclone: "Use web browser to automatically authenticate
+     rclone with remote?")
+    rclone then prints a command like:
+        rclone authorize "drive" "eyJzY29wZSI6ImRyaXZlIn0"
+    1. On a computer WITH a web browser (your laptop), install rclone
+       (https://rclone.org/downloads/, ideally the same version as here:
+       $(rclone version 2>/dev/null | head -1)). No configuration is needed there.
+    2. Run the exact command rclone printed, on that computer.
+    3. Sign in to the Google account that receives your Takeout exports
+       and click Allow.
+    4. That computer prints a long token between "--->" and "<---End
+       paste". Copy all of it, including the braces.
+  config_token>                              (paste the token)
+  Configure this as a Shared Drive (Team Drive)?  y/n>   n
+  Keep this remote?  y/e/d>                  y
+  e/n/d/r/c/s/q>  (back at the menu)         q
+
+Check it works (an error about a missing directory just means Takeout has
+not delivered anything to Drive yet):
+
+    $EXEC rclone lsf $REMOTE
+
+EOF
 }
 
 usage() { sed -n '2,13s/^# \{0,1\}//p' "$0"; }
@@ -159,14 +189,13 @@ cmd=${1:-daemon}
 case "$cmd" in
     daemon) cmd_daemon ;;
     sync) prepare; run_sync "$@" ;;
-    status) as_user python3 "$APP_DIR/takeout_sync.py" status "$@" ;;
+    status) as_user python3 "$APP_DIR/takeout_sync.py" status --staging "$STAGING_DIR" --remote "$REMOTE" "$@" ;;
     import) cmd_import "$@" ;;
-    report) as_user python3 "$APP_DIR/gphotos_backup.py" report "$@" ;;
-    verify) as_user python3 "$APP_DIR/gphotos_backup.py" verify "$@" ;;
+    report) as_user python3 "$APP_DIR/gphotos_backup.py" report --dest "$PHOTOS_DIR" "$@" ;;
+    verify) as_user python3 "$APP_DIR/gphotos_backup.py" verify --dest "$PHOTOS_DIR" "$@" ;;
     rclone) as_user rclone "$@" ;;
     guide) cmd_guide ;;
-    settings) as_user python3 "$APP_DIR/media_config.py" show ;;
-    shell) exec bash ;;
+    shell) exec bash "$@" ;;
     help|-h|--help) usage ;;
     *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;
 esac

@@ -40,7 +40,6 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gphotos_backup  # noqa: E402
-import media_config  # noqa: E402
 
 # takeout-20261217T101500Z-001.zip, takeout-20261217T101500Z-3-001.tgz, ...
 ARCHIVE_RE = re.compile(
@@ -339,47 +338,36 @@ def status(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    try:
-        cfg = media_config.load()
-    except media_config.ConfigError as exc:
-        log(f"error: {exc}")
-        return 2
-
-    def from_settings(key: str) -> str:
-        return f" (default: {cfg[key]}, from settings)" if cfg.get(key) else ""
-
     ap = argparse.ArgumentParser(
         description="Download scheduled Google Takeout exports from Drive and import them.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--staging", type=Path,
+    common.add_argument("--staging", type=Path, required=True,
                         help="local folder for downloads and sync state "
-                             "(needs room for one export)" + from_settings("staging"))
+                             "(needs room for one export)")
     common.add_argument("--rclone", default="rclone", help="rclone executable")
     common.add_argument("--rclone-arg", action="append", default=[],
                         help="extra argument for every rclone call, e.g. --rclone-arg=--config=/path")
 
     sp = sub.add_parser("sync", parents=[common], help="download and import new exports")
-    sp.add_argument("--remote", default=cfg.get("remote"),
-                    help="rclone path of the Takeout folder, e.g. gdrive:Takeout"
-                         + from_settings("remote"))
-    sp.add_argument("--dest", type=Path, help="photo library root" + from_settings("dest"))
-    sp.add_argument("--delete-remote", action=argparse.BooleanOptionalAction,
-                    default=bool(cfg.get("delete_remote", False)),
+    sp.add_argument("--remote", required=True,
+                    help="rclone path of the Takeout folder, e.g. gdrive:Takeout")
+    sp.add_argument("--dest", type=Path, required=True, help="photo library root")
+    sp.add_argument("--delete-remote", action=argparse.BooleanOptionalAction, default=False,
                     help="delete archives from Drive after a successful import")
     sp.add_argument("--keep-archives", action="store_true",
                     help="keep downloaded archives in the staging folder")
     sp.add_argument("--settle-hours", type=float, default=2,
                     help="wait until an export's newest archive is this old (default 2)")
     sp.add_argument("--album-links", choices=["none", "symlink", "hardlink"],
-                    default=cfg.get("album_links", "none"))
+                    default="none")
     sp.add_argument("--write-exif", action=argparse.BooleanOptionalAction,
-                    default=bool(cfg.get("write_exif", False)))
+                    default=False)
     sp.add_argument("--include-trash", action="store_true")
     sp.add_argument("--no-json", dest="keep_json", action="store_false")
     sp.add_argument("--live-videos", choices=["keep", "separate", "skip"],
-                    default=cfg.get("live_videos", "keep"),
+                    default="keep",
                     help="Live Photo clips: keep beside the photo, put under LivePhotos/ "
                          "(recommended for Plex), or skip")
     sp.add_argument("--no-plexignore", dest="plexignore", action="store_false")
@@ -388,31 +376,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     st = sub.add_parser("status", parents=[common],
                         help="show the inferred Takeout schedule and export history")
-    st.add_argument("--remote", default=cfg.get("remote"),
-                    help="also look at archives waiting on Drive" + from_settings("remote"))
+    st.add_argument("--remote", help="also look at archives waiting on Drive")
 
     args = ap.parse_args(argv)
-    if cfg.get("rclone_config") and not any(a.startswith("--config") for a in args.rclone_arg):
-        args.rclone_arg.insert(0, f"--config={cfg['rclone_config']}")
-    try:
-        if args.staging is None:
-            if not cfg.get("staging"):
-                raise media_config.ConfigError(
-                    "no staging folder: pass --staging, or run ./install.sh --setup")
-            args.staging = Path(cfg["staging"]).expanduser()
-            if not args.staging.is_dir():
-                raise media_config.ConfigError(
-                    f"the configured download folder {args.staging} doesn't exist. If it is "
-                    "on a USB or network drive, check that the drive is mounted.")
-        if args.cmd == "sync":
-            if not args.remote:
-                raise media_config.ConfigError(
-                    "no Drive folder: pass --remote (e.g. gdrive:Takeout), "
-                    "or run ./install.sh --setup")
-            args.dest = media_config.resolve_dest(args.dest, cfg)
-    except media_config.ConfigError as exc:
-        log(f"error: {exc}")
-        return 2
     return sync(args) if args.cmd == "sync" else status(args)
 
 
