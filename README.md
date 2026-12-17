@@ -58,6 +58,9 @@ It supports apt (Debian/Ubuntu), dnf (Fedora), pacman (Arch), zypper (openSUSE) 
 After installing, it offers to run the folder setup described next.
 Other options: `./install.sh --check` only reports what's installed, including whether rclone is connected to Google Drive. `--rclone-guide` prints the answers for `rclone config`. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
 
+**On Unraid**, see [Running on Unraid](#running-on-unraid): tools come from plugins there, and
+`install.sh` adjusts its setup so everything survives a reboot.
+
 There are **no Python packages to install**. Both scripts use only Python's standard library, so
 `pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own
 also works on Windows. `takeout_sync.py` needs Linux or macOS.
@@ -124,6 +127,97 @@ Setup can also run without questions, which is handy on a NAS:
 ```
 
 Any question not answered with an option takes its default.
+
+## Running on Unraid
+
+Unraid runs from memory. At every reboot, only the USB flash drive (`/boot`) and your array and
+pools (`/mnt/...`) are kept, and everything else starts fresh. `install.sh` detects Unraid and
+adjusts for this:
+
+| Piece | Normal Linux | On Unraid |
+|---|---|---|
+| Installing rclone and exiftool | apt, dnf, pacman, zypper or Homebrew | Explains which plugin to install, since Unraid has no package manager |
+| Settings file | `~/.config/media_backup/config.json` | `/boot/config/media_backup/config.json` (flash drive) |
+| rclone's Google Drive connection | rclone's usual place | If rclone keeps it somewhere that's erased at reboot, setup copies it to `/boot/config/rclone/rclone.conf` and the sync uses that copy |
+| Hourly schedule | systemd timer or crontab | `/boot/config/plugins/dynamix/media_backup-takeout-sync.cron`, loaded with `update_cron` |
+| Sync log | `journalctl` or `~/takeout-sync.log` | `takeout-sync.log` in the download folder |
+| Folders | anywhere you can write | must be inside a share, disk or pool under `/mnt`. Setup refuses anything that would be erased |
+
+> This has been tested on a simulated Unraid layout, not on a real Unraid server yet. If something
+> doesn't match your server, the [User Scripts option](#scheduling-with-user-scripts-instead) below
+> is a reliable fallback for the schedule.
+
+### 1. Install the tools from the Apps tab
+
+- **Python 3.9 or newer:** check with `python3 --version` in the Unraid terminal. If it's missing,
+  search the **Apps** tab (Community Applications) for "python" and install a plugin that provides
+  Python 3. The long-standing "Python 3 for UNRAID" plugin's support ended in November 2026.
+- **rclone:** included with Unraid 7.2 and later. On older versions, install the **rclone** plugin from the Apps tab.
+- **exiftool** (optional, for correct dates in Plex): there's no plugin. If `perl -v` works, download
+  Image-ExifTool from <https://exiftool.org>, unpack it into a share so the program is at
+  `/mnt/user/appdata/exiftool/exiftool`, and save its location:
+
+  ```bash
+  python3 /mnt/user/appdata/media_backup/media_config.py set exiftool=/mnt/user/appdata/exiftool/exiftool
+  ```
+
+### 2. Put media_backup on a share
+
+A copy anywhere else, such as `/root`, disappears at reboot, and the hourly sync with it.
+Setup warns and stops if you run it from there. Open the terminal (the `>_` icon in the web UI, or SSH):
+
+```bash
+git clone -b init https://github.com/williamajones4/media_backup.git /mnt/user/appdata/media_backup
+```
+
+After the pull request is merged, use `main` instead of `init`. If `git` isn't available, download
+the ZIP from the repository's GitHub page and unzip it to the same place.
+
+### 3. Run the installer
+
+```bash
+cd /mnt/user/appdata/media_backup && bash install.sh
+```
+
+1. It lists any plugins you still need, then offers the folder setup.
+2. **Connect Google Drive** when it shows the rclone guide. An Unraid server has no browser, so you
+   sign in on your laptop, and the guide walks you through it. If the connection needs to live on the
+   flash drive, the guide's commands already include `--config /boot/config/rclone/rclone.conf`.
+3. **Choose folders.** The defaults are `/mnt/user/photos/GooglePhotos` for the library and
+   `/mnt/user/appdata/media_backup/staging` for downloads.
+   - A top-level folder under `/mnt/user` is a share. To pick a share's disks and cache yourself,
+     create it in **Shares → Add Share** before running setup. Otherwise it's created with default settings.
+   - For the download folder, a share that uses a cache pool makes downloads and imports much faster
+     than writing straight to the parity array.
+4. **Answer the options and the hourly sync question.** The schedule is saved on the flash drive and
+   loaded right away. Its log is `takeout-sync.log` in your download folder.
+
+If the array is stopped when the sync runs, the library's marker file is missing, so the sync stops
+with an error instead of writing photos into memory.
+
+### Scheduling with User Scripts instead
+
+If the schedule doesn't show up in `/etc/cron.d/root` after running `update_cron` or rebooting,
+use the **User Scripts** plugin from the Apps tab. Some Unraid versions have had bugs in how
+`update_cron` runs at boot.
+
+1. Delete `/boot/config/plugins/dynamix/media_backup-takeout-sync.cron`, then run `update_cron`, so the sync doesn't run twice.
+2. In **Settings → User Scripts**, add a new script with:
+
+   ```bash
+   #!/bin/bash
+   python3 /mnt/user/appdata/media_backup/takeout_sync.py sync
+   ```
+
+3. Set its schedule to **Custom** with `17 * * * *` (17 minutes past every hour).
+
+### Plex in Docker
+
+On Unraid, Plex usually runs as a Docker container that only sees the folders you map into it.
+Edit the Plex container and add a path: set **Host path** to your library folder (for example
+`/mnt/user/photos/GooglePhotos`) and **Container path** to something like `/photos`. Read-only is fine.
+Then create a Photos library in Plex pointing at `/photos`. The `.plexignore` file works the same inside
+the container, so `Albums/` and `LivePhotos/` stay hidden.
 
 ## Google Photos → local disk (`gphotos_backup.py`)
 

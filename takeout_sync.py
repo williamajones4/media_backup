@@ -392,6 +392,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="also look at archives waiting on Drive" + from_settings("remote"))
 
     args = ap.parse_args(argv)
+    if cfg.get("rclone_config") and not any(a.startswith("--config") for a in args.rclone_arg):
+        args.rclone_arg.insert(0, f"--config={cfg['rclone_config']}")
     try:
         if args.staging is None:
             if not cfg.get("staging"):

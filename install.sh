@@ -16,7 +16,8 @@
 #       use their defaults
 #
 # Supports apt (Debian/Ubuntu), dnf (Fedora/RHEL), pacman (Arch),
-# zypper (openSUSE) and Homebrew (macOS).
+# zypper (openSUSE) and Homebrew (macOS). On Unraid it explains which plugins
+# to install, and keeps settings and the schedule on the flash drive.
 
 set -euo pipefail
 
@@ -35,7 +36,18 @@ OPT_SCHEDULE=""    # yes | no | "" (ask)
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-usage() { sed -n '2,21s/^# \{0,1\}//p' "$0"; }
+# Unraid runs from memory: only the flash drive (/boot) and /mnt survive a
+# reboot. The MEDIA_BACKUP_UNRAID_* variables exist only so tests can simulate it.
+UNRAID_VERSION_FILE=${MEDIA_BACKUP_UNRAID_VERSION_FILE:-/etc/unraid-version}
+UNRAID_FLASH=${MEDIA_BACKUP_UNRAID_FLASH:-/boot}
+UNRAID_CRON_TABLE=${MEDIA_BACKUP_UNRAID_CRON_TABLE:-/etc/cron.d/root}
+is_unraid() { [ -e "$UNRAID_VERSION_FILE" ]; }
+on_unraid_storage() {   # does PATH survive an Unraid reboot?
+    case "$1" in /mnt/*|"$UNRAID_FLASH"/*) return 0 ;; *) return 1 ;; esac
+}
+RCLONE_CONF_OVERRIDE=""   # rclone config file chosen during this run's setup
+
+usage() { sed -n '2,22s/^# \{0,1\}//p' "$0"; }
 
 for arg in "$@"; do
     case "$arg" in
@@ -62,7 +74,7 @@ done
 if [ -t 1 ]; then
     OK=$'\e[32m✓\e[0m'; BAD=$'\e[31m✗\e[0m'; SKIP=$'\e[90m-\e[0m'; B=$'\e[1m'; N=$'\e[0m'
 else
-    OK="OK"; BAD="MISSING"; SKIP="-"; B=""; N=""
+    OK="OK"; BAD="ERROR"; SKIP="-"; B=""; N=""
 fi
 
 # ---------------------------------------------------------------- rclone guide
@@ -95,10 +107,27 @@ detect_browser_mode() {
 # Run rclone as the user who will run the sync, even under sudo: rclone keeps
 # its Drive connection in that user's home directory.
 rclone_as_user() {
+    local conf=${RCLONE_CONF_OVERRIDE:-$(cfg_get rclone_config)} extra=()
+    [ -n "$conf" ] && extra=(--config "$conf")
     if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-        sudo -u "$SUDO_USER" -H rclone "$@"
+        sudo -u "$SUDO_USER" -H rclone ${extra[@]+"${extra[@]}"} "$@"
     else
-        rclone "$@"
+        rclone ${extra[@]+"${extra[@]}"} "$@"
+    fi
+}
+
+# On Unraid, the rclone config file the sync should use, if rclone's own
+# default would be erased at reboot (Unraid 7.2+'s built-in rclone keeps it in
+# /root). Prints nothing when rclone's default location is fine.
+unraid_rclone_conf() {
+    is_unraid || return 0
+    local conf active
+    conf=${RCLONE_CONF_OVERRIDE:-$(cfg_get rclone_config)}
+    if [ -n "$conf" ]; then echo "$conf"; return 0; fi
+    command -v rclone >/dev/null 2>&1 || return 0
+    active=$(rclone config file 2>/dev/null | tail -n1 || true)
+    if [ -n "$active" ] && ! on_unraid_storage "$active"; then
+        echo "$UNRAID_FLASH/config/rclone/rclone.conf"
     fi
 }
 
@@ -109,16 +138,27 @@ drive_remotes() {
 
 print_rclone_guide() {
     detect_browser_mode
-    local mode=$MODE
+    local mode=$MODE conf rc=rclone
+    conf=$(unraid_rclone_conf)
+    [ -n "$conf" ] && rc="rclone --config '$conf'"
     cat <<EOF
 
 ${B}Connecting rclone to Google Drive${N}
 This machine: ${B}${mode}${N} ($DETECT_REASON).
 Wrong? Re-run with ./install.sh --rclone-guide --desktop (or --headless).
+EOF
+    if [ -n "$conf" ]; then
+        cat <<EOF
+On Unraid, rclone's usual config file is erased at every reboot, so keep the
+connection on the flash drive instead: $conf
+(./install.sh --setup tells the sync to use that file.)
+EOF
+    fi
+    cat <<EOF
 
 Run this as the user that will run the sync (not with sudo):
 
-    rclone config
+    $rc config
 
 Answer its questions like this. The questions list many options; type the
 answer shown, and press Enter alone where it says "(blank)".
@@ -164,7 +204,7 @@ EOF
   config_token>                              (paste the token)
 EOF
     fi
-    cat <<'EOF'
+    cat <<EOF
   Configure this as a Shared Drive (Team Drive)?  y/n>   n
   Keep this "gdrive" remote?  y/e/d>         y
   e/n/d/r/c/s/q>  (back at the menu)         q
@@ -172,7 +212,7 @@ EOF
 Check it works (an error about a missing directory just means Takeout has
 not delivered anything to Drive yet):
 
-    rclone lsf gdrive:Takeout
+    $rc lsf gdrive:Takeout
 
 Then use --remote gdrive:Takeout with takeout_sync.py.
 EOF
@@ -228,6 +268,12 @@ ask_yn() {
     fi
 }
 
+have_exiftool() {
+    command -v exiftool >/dev/null 2>&1 && return 0
+    local configured; configured=$(cfg_get exiftool)
+    [ -n "$configured" ] && [ -x "$configured" ]
+}
+
 abspath() { python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$1"; }
 cfg_get() { python3 "$REPO_DIR/media_config.py" get "$1" 2>/dev/null || true; }
 free_space() { df -Ph "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
@@ -235,6 +281,23 @@ free_space() { df -Ph "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
 # Warn when DIR is on a separately mounted or network drive.
 warn_separate_drive() {
     local dir=$1 role=$2 mnt home_mnt fstype=""
+    if is_unraid; then
+        case "$dir" in
+            /mnt/disks/*|/mnt/remotes/*|/mnt/addons/*)
+                echo "  ! This is an Unassigned Devices or remote mount. If it isn't mounted when"
+                echo "    the sync runs, the sync stops with an error." ;;
+            *)
+                echo "  On the Unraid array or a pool. If the array is stopped when the sync runs,"
+                echo "  the sync stops with an error instead of writing into memory." ;;
+        esac
+        if [ "$role" = staging ]; then
+            case "$dir" in /mnt/user/*|/mnt/disk[0-9]*)
+                echo "  Tip: a share that uses a cache pool makes downloads and imports much"
+                echo "  faster than writing straight to the parity array." ;;
+            esac
+        fi
+        return 0
+    fi
     mnt=$(df -P "$dir" 2>/dev/null | awk 'NR==2 {print $6}')
     home_mnt=$(df -P "$HOME" 2>/dev/null | awk 'NR==2 {print $6}')
     if [ "$(uname -s)" = Linux ]; then fstype=$(stat -f -c %T "$dir" 2>/dev/null || true); fi
@@ -265,6 +328,26 @@ setup_folder() {
             case "$other/" in "$dir/"*)
                 echo "  $BAD the library can't be inside this folder."
                 interactive || return 1; continue ;;
+            esac
+        fi
+        if is_unraid; then
+            case "$dir" in
+                /mnt/user|/mnt/user0|/mnt/disk[0-9]*|/mnt/cache|/mnt/disks|/mnt/remotes)
+                    echo "  $BAD pick a folder inside a share, not $dir itself."
+                    interactive || return 1; continue ;;
+                /mnt/*) ;;
+                *)
+                    echo "  $BAD on Unraid only folders under /mnt (your shares, disks and pools)"
+                    echo "    survive a reboot. $dir would be erased."
+                    interactive || return 1; continue ;;
+            esac
+            case "$dir" in /mnt/user/*)
+                local share=${dir#/mnt/user/}; share=${share%%/*}
+                if [ ! -d "/mnt/user/$share" ]; then
+                    echo "  ! There is no share called '$share' yet; this would create one with"
+                    echo "    default settings. To choose its disks and cache, create it first in"
+                    echo "    the web UI (Shares > Add Share), then run setup again."
+                fi ;;
             esac
         fi
         if [ -e "$dir" ] && [ ! -d "$dir" ]; then
@@ -313,8 +396,24 @@ run_setup() {
     local dest staging remote delete="no" plex="no" write_exif="no" live="keep"
     local albums="none" answer schedule default first scope
 
+    local def_dest="$HOME/GooglePhotosBackup" def_staging="$HOME/takeout-staging" go
+
     echo
     echo "${B}Folder setup${N}"
+    if is_unraid; then
+        echo "Unraid detected: settings and the schedule are kept on the flash drive."
+        def_dest=/mnt/user/photos/GooglePhotos
+        def_staging=/mnt/user/appdata/media_backup/staging
+        if ! on_unraid_storage "$REPO_DIR"; then
+            echo "  ! This copy of media_backup is in $REPO_DIR, which is in memory and"
+            echo "    disappears at the next reboot, and the scheduled sync with it. Put it on a"
+            echo "    share first, for example:"
+            echo "      git clone -b init https://github.com/williamajones4/media_backup.git \\"
+            echo "          /mnt/user/appdata/media_backup"
+            ask_yn go "  Continue with this copy anyway?" no
+            [ "$go" = yes ] || return 1
+        fi
+    fi
     echo "Settings are saved to $(python3 "$REPO_DIR/media_config.py" path)."
     echo "Both scripts use them, so you won't need --dest or --staging."
 
@@ -323,17 +422,30 @@ run_setup() {
     echo "   folders. Point Plex at this folder. It needs room for your whole library."
     default=${OPT_DEST:-$(cfg_get dest)}
     PRESET=${OPT_DEST:+1} setup_folder dest "Photo library folder" \
-        "${default:-$HOME/GooglePhotosBackup}" library || return 1
+        "${default:-$def_dest}" library || return 1
 
     echo
     echo "2. The download folder: Takeout archives wait here while they're imported,"
     echo "   then get deleted. It needs room for one full export (often 10-100+ GB)."
     default=${OPT_STAGING:-$(cfg_get staging)}
     PRESET=${OPT_STAGING:+1} setup_folder staging "Download folder" \
-        "${default:-$HOME/takeout-staging}" staging "$dest" || return 1
+        "${default:-$def_staging}" staging "$dest" || return 1
 
     echo
     echo "3. The Google Drive folder Takeout delivers to (rclone name:folder)."
+    local rconf active
+    rconf=$(unraid_rclone_conf)
+    if [ -n "$rconf" ] && [ -z "$(cfg_get rclone_config)" ]; then
+        active=$(rclone config file 2>/dev/null | tail -n1 || true)
+        echo "  ! rclone keeps its Google Drive connection in $active,"
+        echo "    which Unraid erases at every reboot. The sync will use a copy on the flash"
+        echo "    drive instead: $rconf"
+        if [ -s "$active" ] && [ ! -e "$rconf" ]; then
+            mkdir -p "$(dirname "$rconf")" && cp "$active" "$rconf"
+            echo "    Copied your current rclone connections there."
+        fi
+    fi
+    RCLONE_CONF_OVERRIDE=$rconf
     first=$(drive_remotes | head -n1)
     default=${OPT_REMOTE:-$(cfg_get remote)}
     PRESET=${OPT_REMOTE:+1} ask remote "Drive folder" "${default:-${first:-gdrive}:Takeout}"
@@ -363,14 +475,14 @@ run_setup() {
     fi
     if [ "$plex" = yes ]; then
         live=separate
-        if command -v exiftool >/dev/null 2>&1; then
+        if have_exiftool; then
             write_exif=yes
         else
             echo "  ! exiftool isn't installed, so photos without a built-in date may show on"
             echo "    the wrong day in Plex. Install it (./install.sh) and run setup again."
         fi
         echo "  Live Photo clips go to LivePhotos/, which Plex skips."
-    elif command -v exiftool >/dev/null 2>&1; then
+    elif have_exiftool; then
         default=no; [ "$(cfg_get write_exif)" = true ] && default=yes
         ask_yn write_exif "Write the date and location into files that don't have them?" "$default"
     fi
@@ -386,7 +498,7 @@ run_setup() {
 
     python3 "$REPO_DIR/media_config.py" set "dest=$dest" "staging=$staging" "remote=$remote" \
         "delete_remote=$delete" "write_exif=$write_exif" "live_videos=$live" \
-        "album_links=$albums" >/dev/null
+        "album_links=$albums" ${rconf:+"rclone_config=$rconf"} >/dev/null
     python3 "$REPO_DIR/media_config.py" mark-library "$dest"
     echo
     echo "$OK Settings saved:"
@@ -403,7 +515,9 @@ run_setup() {
     echo "Done. Useful commands:"
     echo "  python3 $REPO_DIR/takeout_sync.py sync --dry-run   see what the next sync would do"
     echo "  python3 $REPO_DIR/takeout_sync.py status           your Takeout schedule"
-    echo "  python3 $REPO_DIR/gphotos_backup.py import ~/Downloads/takeout-*.zip"
+    local example_dl="$HOME/Downloads"
+    is_unraid && example_dl=/mnt/user/downloads
+    echo "  python3 $REPO_DIR/gphotos_backup.py import $example_dl/takeout-*.zip"
     echo "                                                     import archives you downloaded"
     echo "  python3 $REPO_DIR/gphotos_backup.py report --verify   what's safe to delete from Google"
 }
@@ -413,6 +527,32 @@ install_schedule() {
     py=$(command -v python3)
     rclone_dir=$(dirname "$(command -v rclone 2>/dev/null || echo /usr/bin/rclone)")
     path_env="$rclone_dir:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+    if is_unraid; then
+        # Unraid rebuilds its crontab at boot from *.cron files in plugin folders on
+        # the flash drive; dynamix (the web UI) is always installed.
+        local cron_dir="$UNRAID_FLASH/config/plugins/dynamix" cron_file log line
+        cron_file="$cron_dir/media_backup-takeout-sync.cron"
+        log="$(cfg_get staging)/takeout-sync.log"
+        line="17 * * * * PATH='$path_env' python3 '$REPO_DIR/takeout_sync.py' sync >> '$log' 2>&1"
+        mkdir -p "$cron_dir"
+        {
+            echo "# media_backup: check Google Drive for new Takeout exports every hour."
+            echo "# Created by $REPO_DIR/install.sh --setup."
+            echo "# To stop it: delete this file, then run update_cron."
+            echo "${line//%/\\%}"
+        } > "$cron_file"
+        command -v update_cron >/dev/null 2>&1 && update_cron || true
+        if grep -qF "$REPO_DIR/takeout_sync.py" "$UNRAID_CRON_TABLE" 2>/dev/null; then
+            echo "  $OK Hourly sync scheduled (17 minutes past each hour); it survives reboots."
+        else
+            echo "  ! Saved the schedule to $cron_file, but it isn't active yet."
+            echo "    Run update_cron, or reboot. If it still isn't listed in $UNRAID_CRON_TABLE,"
+            echo "    use the User Scripts plugin instead (see README, Unraid section)."
+        fi
+        echo "    Log: $log"
+        return 0
+    fi
 
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
         unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
@@ -525,7 +665,12 @@ report_tool() {   # name, wanted?, version command...
     fi
 }
 report_tool rclone "$WANT_RCLONE" rclone version
-report_tool exiftool "$WANT_EXIFTOOL" exiftool -ver
+if [ "$WANT_EXIFTOOL" = 1 ] && ! command -v exiftool >/dev/null 2>&1 \
+        && [ "$python_ok" = 1 ] && have_exiftool; then
+    echo "$OK exiftool $("$(cfg_get exiftool)" -ver 2>/dev/null | head -n1) ($(cfg_get exiftool))"
+else
+    report_tool exiftool "$WANT_EXIFTOOL" exiftool -ver
+fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
     drive_ok=0
@@ -539,6 +684,34 @@ if [ "$CHECK_ONLY" = 1 ]; then
     fi
     [ "$python_ok" = 1 ] && [ ${#missing[@]} -eq 0 ] && [ "$drive_ok" = 1 ] \
         && [ "$folders_ok" = 1 ] && exit 0 || exit 1
+fi
+
+if is_unraid && { [ ${#missing[@]} -gt 0 ] || [ "$python_ok" != 1 ]; }; then
+    echo
+    echo "This is Unraid. It has no package manager this script can use, and anything"
+    echo "installed outside a plugin is gone after a reboot. Instead:"
+    if [ "$python_ok" != 1 ]; then
+        echo "  python3   Apps tab (Community Applications): search \"python\" and install a"
+        echo "            plugin that provides Python 3.9 or newer. (The long-standing \"Python 3"
+        echo "            for UNRAID\" plugin's support ended in November 2026.)"
+    fi
+    for tool in ${missing[@]+"${missing[@]}"}; do
+        case "$tool" in
+            rclone)
+                echo "  rclone    Included with Unraid 7.2 and later. On older versions, install the"
+                echo "            \"rclone\" plugin from the Apps tab." ;;
+            exiftool)
+                echo "  exiftool  Optional (dates for Plex). If 'perl -v' works, download"
+                echo "            Image-ExifTool from https://exiftool.org, unpack it into a share,"
+                echo "            e.g. /mnt/user/appdata/exiftool, then run:"
+                echo "              python3 media_config.py set exiftool=/mnt/user/appdata/exiftool/exiftool"
+                echo "            Or skip it with --no-exiftool." ;;
+        esac
+    done
+    [ "$python_ok" = 1 ] || exit 1
+    check_drive_connection || true
+    offer_setup || true
+    exit 1
 fi
 
 if [ ${#missing[@]} -eq 0 ]; then
@@ -616,10 +789,10 @@ if [ "$ASSUME_YES" != 1 ]; then
 fi
 
 if [ "$pm" = apt-get ]; then
-    "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive "${install_cmd[@]}"
+    ${sudo_cmd[@]+"${sudo_cmd[@]}"} env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    ${sudo_cmd[@]+"${sudo_cmd[@]}"} env DEBIAN_FRONTEND=noninteractive "${install_cmd[@]}"
 else
-    "${sudo_cmd[@]}" "${install_cmd[@]}"
+    ${sudo_cmd[@]+"${sudo_cmd[@]}"} "${install_cmd[@]}"
 fi
 
 # ---------------------------------------------------------------- Result

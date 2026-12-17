@@ -360,7 +360,15 @@ class ExifTool:
     def __init__(self) -> None:
         exe = shutil.which("exiftool")
         if not exe:
-            raise SystemExit("--write-exif needs exiftool on PATH (https://exiftool.org)")
+            try:
+                configured = media_config.load().get("exiftool")
+            except media_config.ConfigError:
+                configured = None
+            if configured and os.access(configured, os.X_OK):
+                exe = configured
+        if not exe:
+            raise SystemExit("--write-exif needs exiftool on PATH (https://exiftool.org), "
+                             "or its path saved with: python3 media_config.py set exiftool=PATH")
         self.proc = subprocess.Popen(
             [exe, "-stay_open", "True", "-@", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

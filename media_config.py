@@ -3,6 +3,8 @@
 
 The settings file is JSON at ~/.config/media_backup/config.json (or
 $XDG_CONFIG_HOME/media_backup/config.json, or the path in $MEDIA_BACKUP_CONFIG).
+On Unraid, where only the flash drive and /mnt survive a reboot, it is
+/boot/config/media_backup/config.json.
 gphotos_backup.py and takeout_sync.py use it for their defaults, so --dest,
 --staging and --remote become optional. Anything given on the command line
 still wins.
@@ -35,6 +37,8 @@ KEYS: dict[str, type] = {
     "write_exif": bool,
     "live_videos": str,     # keep | separate | skip
     "album_links": str,     # none | symlink | hardlink
+    "rclone_config": str,   # rclone config file to use (Unraid: one on the flash drive)
+    "exiftool": str,        # exiftool program, if it isn't on PATH
 }
 CHOICES = {"live_videos": {"keep", "separate", "skip"},
            "album_links": {"none", "symlink", "hardlink"}}
@@ -44,9 +48,21 @@ class ConfigError(Exception):
     pass
 
 
+# The two environment variables below exist only so tests can simulate Unraid.
+def unraid_flash() -> Optional[Path]:
+    """Unraid's flash drive (/boot) if this is Unraid, else None."""
+    version_file = os.environ.get("MEDIA_BACKUP_UNRAID_VERSION_FILE", "/etc/unraid-version")
+    if not Path(version_file).exists():
+        return None
+    return Path(os.environ.get("MEDIA_BACKUP_UNRAID_FLASH", "/boot"))
+
+
 def config_path() -> Path:
     if os.environ.get("MEDIA_BACKUP_CONFIG"):
         return Path(os.environ["MEDIA_BACKUP_CONFIG"]).expanduser()
+    flash = unraid_flash()
+    if flash is not None:
+        return flash / "config" / "media_backup" / "config.json"
     base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
     return Path(base).expanduser() / "media_backup" / "config.json"
 
@@ -85,7 +101,7 @@ def parse_value(key: str, raw: str) -> Any:
         raise ConfigError(f"{key} must be true or false, not {raw!r}")
     if key in CHOICES and raw not in CHOICES[key]:
         raise ConfigError(f"{key} must be one of {', '.join(sorted(CHOICES[key]))}")
-    if key in {"dest", "staging"}:
+    if key in {"dest", "staging", "rclone_config", "exiftool"}:
         return str(Path(raw).expanduser().resolve())
     return raw
 

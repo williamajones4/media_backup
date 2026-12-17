@@ -2,12 +2,14 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gphotos_backup as gb  # noqa: E402
@@ -159,6 +161,69 @@ class ScriptDefaultsTests(ConfigTestCase):
         self.assertEqual(code, 1)
         self.assertIn("couldn't list", out)
         self.assertNotIn("takeout_sync.py", out)   # no traceback from our own code
+
+
+class UnraidSettingsTests(ConfigTestCase):
+    def test_settings_live_on_the_flash_drive(self):
+        os.environ.pop("MEDIA_BACKUP_CONFIG")
+        version = self.dir / "unraid-version"
+        version.write_text('version="7.2.1"\n')
+        flash = self.dir / "boot"
+        env = {"MEDIA_BACKUP_UNRAID_VERSION_FILE": str(version),
+               "MEDIA_BACKUP_UNRAID_FLASH": str(flash)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(mc.unraid_flash(), flash)
+            self.assertEqual(mc.config_path(), flash / "config/media_backup/config.json")
+            mc.save({"dest": "/mnt/user/photos"})
+            self.assertEqual(mc.load(), {"dest": "/mnt/user/photos"})
+
+    def test_not_unraid(self):
+        with mock.patch.dict(os.environ, {"MEDIA_BACKUP_UNRAID_VERSION_FILE":
+                                          str(self.dir / "missing")}):
+            self.assertIsNone(mc.unraid_flash())
+            self.assertEqual(mc.config_path(), self.cfg_file)
+
+
+class RcloneConfigSettingTests(ScriptDefaultsTests):
+    """The rclone_config setting (used on Unraid) reaches every rclone call."""
+
+    def logging_rclone(self):
+        log = self.dir / "calls.log"
+        script = self.dir / "rclone-log"
+        script.write_text(f"#!/bin/sh\necho \"$*\" >> {log}\necho '[]'\n")
+        script.chmod(0o755)
+        return script, log
+
+    def test_setting_adds_config_flag(self):
+        script, log = self.logging_rclone()
+        self.save(dest=str(self.lib), staging=str(self.staging), remote="gdrive:Takeout",
+                  rclone_config="/boot/config/rclone/rclone.conf")
+        code, out = self.quiet(ts.main, ["sync", "--rclone", str(script)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("--config=/boot/config/rclone/rclone.conf", log.read_text())
+
+    def test_explicit_config_arg_wins(self):
+        script, log = self.logging_rclone()
+        self.save(dest=str(self.lib), staging=str(self.staging), remote="gdrive:Takeout",
+                  rclone_config="/boot/config/rclone/rclone.conf")
+        code, out = self.quiet(ts.main, ["sync", "--rclone", str(script),
+                                         "--rclone-arg=--config=/other.conf"])
+        self.assertEqual(code, 0, out)
+        calls = log.read_text()
+        self.assertIn("--config=/other.conf", calls)
+        self.assertNotIn("/boot/config", calls)
+
+    @unittest.skipUnless(shutil.which("exiftool"), "exiftool not installed")
+    def test_exiftool_path_from_settings(self):
+        real = shutil.which("exiftool")
+        self.save(exiftool=real)
+        with mock.patch("gphotos_backup.shutil.which", return_value=None):
+            tool = gb.ExifTool()
+            tool.close()
+        self.save()
+        with mock.patch("gphotos_backup.shutil.which", return_value=None):
+            with self.assertRaises(SystemExit):
+                gb.ExifTool()
 
 
 if __name__ == "__main__":
