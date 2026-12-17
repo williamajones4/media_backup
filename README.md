@@ -37,6 +37,7 @@ flowchart LR
 | `contrib/takeout-sync.service`, `.timer` | Example systemd units for running the sync every hour. `./install.sh --setup` installs its own version for you. |
 | `tests/` | Unit tests for both scripts (`python3 -m unittest discover -s tests`). |
 | `install.sh` | Installs rclone and exiftool, then asks where your library and downloads go and sets up the hourly sync. |
+| `Dockerfile`, `docker/` | A container image with everything included, and `docker/setup-container.sh`, which creates the container. See [Running in Docker](#running-in-docker-recommended-on-unraid). |
 | `requirements.txt` | Lists what's needed. It contains no pip packages (see below). |
 
 ## Requirements
@@ -58,8 +59,9 @@ It supports apt (Debian/Ubuntu), dnf (Fedora), pacman (Arch), zypper (openSUSE) 
 After installing, it offers to run the folder setup described next.
 Other options: `./install.sh --check` only reports what's installed, including whether rclone is connected to Google Drive. `--rclone-guide` prints the answers for `rclone config`. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
 
-**On Unraid**, see [Running on Unraid](#running-on-unraid): tools come from plugins there, and
-`install.sh` adjusts its setup so everything survives a reboot.
+**With Docker** (the easiest choice on Unraid), nothing needs installing on the server: see
+[Running in Docker](#running-in-docker-recommended-on-unraid). To run the scripts directly on
+Unraid instead, see [Running on Unraid](#running-on-unraid).
 
 There are **no Python packages to install**. Both scripts use only Python's standard library, so
 `pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own
@@ -128,7 +130,114 @@ Setup can also run without questions, which is handy on a NAS:
 
 Any question not answered with an option takes its default.
 
+## Running in Docker (recommended on Unraid)
+
+The Docker image contains Python, rclone and exiftool, so nothing is installed on the server
+itself. On Unraid this is the simplest route: no plugins, no flash drive tricks, and it survives
+reboots like any other container. It runs the hourly sync itself, so there is no cron to set up.
+
+```mermaid
+flowchart LR
+    subgraph HOST["Server (e.g. Unraid)"]
+        LIBH[("Photo library<br/>/mnt/user/photos/GooglePhotos")]
+        STGH[("Download folder<br/>.../appdata/media-backup/staging")]
+        CFGH[("Settings + Drive connection<br/>.../appdata/media-backup/config")]
+        IMPH[("Your own downloads<br/>(optional)")]
+        PLEX["Plex container"]
+    end
+    subgraph C["media-backup container (runs as 99:100)"]
+        LOOP["every SYNC_INTERVAL_MINUTES:<br/>takeout_sync.py sync"] --> GB["gphotos_backup.py import"]
+    end
+    DR[("Google Drive<br/>Takeout folder")] -->|rclone| LOOP
+    LIBH <-->|/photos| GB
+    STGH <-->|/staging| LOOP
+    CFGH <-->|/config| LOOP
+    IMPH -->|/import read-only| GB
+    LIBH -->|read-only| PLEX
+```
+
+### 1. Get the code onto the server
+
+In the Unraid terminal (the `>_` icon in the web UI):
+
+```bash
+git clone -b init https://github.com/williamajones4/media_backup.git /mnt/user/appdata/media_backup
+```
+
+After the pull request is merged, use `main` instead of `init`.
+
+### 2. Create the container
+
+```bash
+bash /mnt/user/appdata/media_backup/docker/setup-container.sh
+```
+
+It asks for your folders and options (press Enter to accept each default), builds the image, and
+starts a container named `media-backup` that restarts with the server. The defaults on Unraid:
+
+| Inside the container | On the server | What it holds |
+|---|---|---|
+| `/photos` | `/mnt/user/photos/GooglePhotos` | The backup library. Plex can read it. |
+| `/staging` | `/mnt/user/appdata/media-backup/staging` | One Takeout export at a time while it's imported |
+| `/config` | `/mnt/user/appdata/media-backup/config` | Settings and the Google Drive connection |
+| `/import` (optional) | a folder you choose | Takeout archives you downloaded yourself, mounted read-only |
+
+Your answers are saved in `/mnt/user/appdata/media-backup/container.conf`. To change them, run the
+script again. Use the script rather than the container's **Edit** button in the Docker tab, because
+the container was made by the script and not from an Unraid template. You can still start, stop
+and view logs from the Docker tab.
+
+The container refuses to start if `/photos`, `/staging` or `/config` isn't mapped to a folder on the
+server, since files written inside the container are lost when it is recreated. Files are written
+as user 99 and group 100 (Unraid's `nobody:users`), like other Unraid containers.
+
+### 3. Connect Google Drive (once)
+
+```bash
+docker exec -it media-backup media-backup guide
+docker exec -it media-backup media-backup rclone config
+```
+
+The first command prints the answers to give `rclone config`. The server has no browser, so you
+finish signing in on your laptop, and the guide explains how. The connection is saved in `/config`,
+so it survives updates and reboots. The next hourly check picks it up, or run a sync straight away.
+
+### Everyday commands
+
+| Command | What it does |
+|---|---|
+| `docker logs -f media-backup` | Watch the sync log |
+| `docker exec media-backup media-backup sync` | Check Drive and import now |
+| `docker exec media-backup media-backup status` | Your Takeout schedule and what's been imported |
+| `docker exec media-backup media-backup import` | Import the archives in `/import` |
+| `docker exec media-backup media-backup report --verify` | Whether it's safe to delete from Google Photos |
+| `docker exec media-backup media-backup verify` | Re-check every file in the library |
+| `docker exec media-backup media-backup settings` | Show the settings in use |
+
+**Updating:** `cd /mnt/user/appdata/media_backup && git pull`, then
+`bash docker/setup-container.sh -y`. That rebuilds the image and recreates the container with your
+saved answers. Your photos, settings and Drive connection stay in their folders. Unraid's Docker tab
+may show the update status as "not available" for this container because the image is built
+locally. That's expected.
+
+**Container variables** (the script sets these; listed for anyone using `docker run` or Compose):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REMOTE` | `gdrive:Takeout` | rclone remote and folder where Takeout delivers |
+| `DELETE_REMOTE` | `false` | Delete archives from Drive after a successful import |
+| `PLEX` | `false` | `true` writes missing dates into files and moves Live Photo clips to `LivePhotos/` |
+| `ALBUM_LINKS` | `symlink` | `symlink`, `hardlink` or `none` |
+| `SYNC_INTERVAL_MINUTES` | `60` | How often to check Drive. `0` = only when you run `sync` |
+| `PUID` / `PGID` / `UMASK` | `99` / `100` / `002` | Owner and permissions of the files written |
+| `TZ` | `UTC` | Time zone, used to pick each photo's `YYYY/MM` folder |
+
+Plex: map the library folder into the Plex container as described in [Plex in Docker](#plex-in-docker).
+
 ## Running on Unraid
+
+> **Simplest:** use [Docker](#running-in-docker-recommended-on-unraid) instead. This section is for
+> running the scripts directly on Unraid, without a container.
 
 Unraid runs from memory. At every reboot, only the USB flash drive (`/boot`) and your array and
 pools (`/mnt/...`) are kept, and everything else starts fresh. `install.sh` detects Unraid and

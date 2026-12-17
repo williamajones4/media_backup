@@ -139,14 +139,23 @@ drive_remotes() {
 print_rclone_guide() {
     detect_browser_mode
     local mode=$MODE conf rc=rclone
-    conf=$(unraid_rclone_conf)
-    [ -n "$conf" ] && rc="rclone --config '$conf'"
+    local where="Run this as the user that will run the sync (not with sudo):"
+    if [ -n "${MEDIA_BACKUP_RCLONE_CMD:-}" ]; then
+        # Inside the Docker image: the command to type on the host, and the
+        # config file lives in the container's /config folder.
+        rc=$MEDIA_BACKUP_RCLONE_CMD conf=""
+        where="Run this on the server's terminal (on Unraid: the >_ Terminal button):"
+    else
+        conf=$(unraid_rclone_conf)
+        [ -n "$conf" ] && rc="rclone --config '$conf'"
+    fi
     cat <<EOF
 
 ${B}Connecting rclone to Google Drive${N}
 This machine: ${B}${mode}${N} ($DETECT_REASON).
-Wrong? Re-run with ./install.sh --rclone-guide --desktop (or --headless).
 EOF
+    [ -n "${MEDIA_BACKUP_RCLONE_CMD:-}" ] \
+        || echo "Wrong? Re-run with ./install.sh --rclone-guide --desktop (or --headless)."
     if [ -n "$conf" ]; then
         cat <<EOF
 On Unraid, rclone's usual config file is erased at every reboot, so keep the
@@ -156,7 +165,7 @@ EOF
     fi
     cat <<EOF
 
-Run this as the user that will run the sync (not with sudo):
+$where
 
     $rc config
 
@@ -187,7 +196,7 @@ EOF
     your Takeout exports and click Allow. rclone continues by itself.
 EOF
     else
-        cat <<'EOF'
+        cat <<EOF
   Use auto config?  y/n>                     n
     (newer rclone: "Use web browser to automatically authenticate
      rclone with remote?")
@@ -195,7 +204,7 @@ EOF
         rclone authorize "drive" "eyJzY29wZSI6ImRyaXZlIn0"
     1. On a computer WITH a web browser (your laptop), install rclone
        (https://rclone.org/downloads/, ideally the same version as here:
-       run 'rclone version'). No configuration is needed there.
+       check with '$rc version'). No configuration is needed there.
     2. Run the exact command rclone printed, on that computer.
     3. Sign in to the Google account that receives your Takeout exports
        and click Allow.
@@ -689,7 +698,10 @@ fi
 if is_unraid && { [ ${#missing[@]} -gt 0 ] || [ "$python_ok" != 1 ]; }; then
     echo
     echo "This is Unraid. It has no package manager this script can use, and anything"
-    echo "installed outside a plugin is gone after a reboot. Instead:"
+    echo "installed outside a plugin is gone after a reboot."
+    echo "Easiest: skip all of this and run it in Docker, which includes everything:"
+    echo "    bash $REPO_DIR/docker/setup-container.sh"
+    echo "Or, to run it directly on Unraid:"
     if [ "$python_ok" != 1 ]; then
         echo "  python3   Apps tab (Community Applications): search \"python\" and install a"
         echo "            plugin that provides Python 3.9 or newer. (The long-standing \"Python 3"
