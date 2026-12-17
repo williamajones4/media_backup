@@ -35,6 +35,19 @@ flowchart LR
 | `takeout_sync.py` | Uses rclone to find complete Takeout exports on Google Drive, downloads them, runs the import, and cleans up. Its `status` command works out your Takeout schedule. |
 | `contrib/takeout-sync.service`, `.timer` | systemd units that run the sync every hour. |
 | `tests/` | Unit tests for both scripts (`python3 -m unittest discover -s tests`). |
+| `requirements.txt` | Lists what's needed. It contains no pip packages (see below). |
+
+## Requirements
+
+| What | Needed for | Install |
+|---|---|---|
+| Python 3.9+ (Linux or macOS) | both scripts | usually already installed: `python3 --version` |
+| [rclone](https://rclone.org/install/) | `takeout_sync.py` (downloading from Google Drive) | `sudo apt install rclone` / `brew install rclone` |
+| [exiftool](https://exiftool.org) | optional: `--write-exif` (recommended for Plex) | `sudo apt install libimage-exiftool-perl` / `brew install exiftool` |
+
+There are **no Python packages to install**. Both scripts use only Python's standard library, so
+`pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own
+also works on Windows. `takeout_sync.py` needs Linux or macOS.
 
 ## Google Photos → local disk (`gphotos_backup.py`)
 

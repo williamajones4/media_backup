@@ -1,0 +1,21 @@
+# media_backup has NO third-party Python packages: both scripts use only the
+# Python standard library. `pip install -r requirements.txt` therefore installs
+# nothing and succeeds; this file exists to document what is needed.
+#
+# Python
+#   Python 3.9 or newer, on Linux or macOS (takeout_sync.py uses fcntl, so it
+#   does not run on Windows; gphotos_backup.py does).
+#
+# System programs (install with your OS package manager, not pip)
+#   rclone    required by takeout_sync.py to download from Google Drive
+#             https://rclone.org/install/
+#               Debian/Ubuntu:  sudo apt install rclone    (or the newer script:
+#                               sudo -v ; curl https://rclone.org/install.sh | sudo bash)
+#               macOS:          brew install rclone
+#   exiftool  optional, only for --write-exif (recommended for Plex)
+#             https://exiftool.org
+#               Debian/Ubuntu:  sudo apt install libimage-exiftool-perl
+#               macOS:          brew install exiftool
+#
+# Tests use the standard-library unittest module:
+#   python3 -m unittest discover -s tests
