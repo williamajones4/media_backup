@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -143,6 +144,14 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.run_sync("--dry-run"), 0)
         self.assertFalse(self.dest.exists())
         self.assertFalse((self.staging / ts.STATE_FILE).exists())
+
+
+@unittest.skipUnless(shutil.which("rclone"), "rclone not installed")
+class RealRcloneTests(SyncTests):
+    """Run the sync tests again with the real rclone, using local folders as the remote."""
+    def setUp(self):
+        super().setUp()
+        self.rclone = Path(shutil.which("rclone"))
 
 
 if __name__ == "__main__":

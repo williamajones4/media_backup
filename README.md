@@ -35,6 +35,7 @@ flowchart LR
 | `takeout_sync.py` | Uses rclone to find complete Takeout exports on Google Drive, downloads them, runs the import, and cleans up. Its `status` command works out your Takeout schedule. |
 | `contrib/takeout-sync.service`, `.timer` | systemd units that run the sync every hour. |
 | `tests/` | Unit tests for both scripts (`python3 -m unittest discover -s tests`). |
+| `install.sh` | Installs rclone and exiftool with your system's package manager. |
 | `requirements.txt` | Lists what's needed. It contains no pip packages (see below). |
 
 ## Requirements
@@ -44,6 +45,16 @@ flowchart LR
 | Python 3.9+ (Linux or macOS) | both scripts | usually already installed: `python3 --version` |
 | [rclone](https://rclone.org/install/) | `takeout_sync.py` (downloading from Google Drive) | `sudo apt install rclone` / `brew install rclone` |
 | [exiftool](https://exiftool.org) | optional: `--write-exif` (recommended for Plex) | `sudo apt install libimage-exiftool-perl` / `brew install exiftool` |
+
+The easiest way to get them is the install script. It checks your Python version, shows exactly
+what it will install, and asks before installing anything:
+
+```bash
+./install.sh
+```
+
+It supports apt (Debian/Ubuntu), dnf (Fedora), pacman (Arch), zypper (openSUSE) and Homebrew (macOS).
+Other options: `./install.sh --check` only reports what's installed. `--no-exiftool` or `--no-rclone` skips one of them. `-y` installs without asking.
 
 There are **no Python packages to install**. Both scripts use only Python's standard library, so
 `pip install -r requirements.txt` finishes without installing anything. `gphotos_backup.py` on its own

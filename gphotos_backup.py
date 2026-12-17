@@ -367,7 +367,8 @@ class ExifTool:
     def fill_missing(self, path: Path, ts: Optional[int],
                      gps: Optional[tuple[float, float, float]]) -> None:
         """Write date/GPS tags only where the file does not already have them."""
-        base = ["-overwrite_original", "-q", "-q", "-m", "-wm", "cg", "-api", "QuickTimeUTC"]
+        # No -q here: it also suppresses the "{ready}" line we wait for below.
+        base = ["-overwrite_original", "-m", "-wm", "cg", "-api", "QuickTimeUTC"]
         args: list[str] = []
         if ts:
             stamp = datetime.fromtimestamp(ts, timezone.utc).astimezone()
@@ -383,8 +384,12 @@ class ExifTool:
         assert self.proc.stdin and self.proc.stdout
         self.proc.stdin.write("\n".join(base + args + [str(path), "-execute"]) + "\n")
         self.proc.stdin.flush()
-        while not self.proc.stdout.readline().startswith("{ready"):
-            pass
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:   # exiftool exited instead of answering
+                raise OSError(f"exiftool stopped unexpectedly while writing {path}")
+            if line.startswith("{ready"):
+                break
 
     def close(self) -> None:
         if self.proc.stdin:

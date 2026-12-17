@@ -1,9 +1,12 @@
+import base64
 import contextlib
 import csv
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -316,6 +319,49 @@ class ReportTests(unittest.TestCase):
     def test_missing_library(self):
         code, out = self.run_report()
         self.assertEqual(code, 2)
+
+
+# A real 64x48 JPEG with no EXIF data, for tests that run the actual exiftool.
+TINY_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAwAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAUH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AjAFlmwAAAAAAAAAAAAAAAAAAAAAD/9k=")
+
+
+@unittest.skipUnless(shutil.which("exiftool"), "exiftool not installed")
+class ExifToolIntegrationTests(unittest.TestCase):
+    def test_write_exif_fills_only_missing_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            dated = d / "dated.jpg"
+            dated.write_bytes(TINY_JPEG)
+            subprocess.run(["exiftool", "-q", "-overwrite_original",
+                            "-DateTimeOriginal=2015:05:05 05:05:05", str(dated)], check=True)
+            z = d / "takeout-20261201T080000Z-001.zip"
+            when = datetime(2020, 8, 9, 10, 11, 12)
+            meta = json.dumps({"title": "plain.jpg",
+                               "photoTakenTime": {"timestamp": str(int(when.timestamp()))},
+                               "geoData": {"latitude": 51.5, "longitude": -0.12,
+                                           "altitude": 0.0}})
+            with zipfile.ZipFile(z, "w") as zf:
+                zf.writestr(f"{ROOT}/Photos from 2020/plain.jpg", TINY_JPEG)
+                zf.writestr(f"{ROOT}/Photos from 2020/plain.jpg.json", meta)
+                zf.write(dated, f"{ROOT}/Photos from 2020/dated.jpg")
+                zf.writestr(f"{ROOT}/Photos from 2020/dated.jpg.json",
+                            sidecar("dated.jpg", ts(2020, 1, 1)))
+            dest = d / "lib"
+            stats = gb.import_media([z], dest, write_exif=True)
+            self.assertEqual(stats.errors, 0)
+
+            def tag(path, name):
+                out = subprocess.run(["exiftool", "-s3", "-n", f"-{name}", str(path)],
+                                     capture_output=True, text=True, check=True)
+                return out.stdout.strip()
+            plain = dest / "2020/08/plain.jpg"
+            self.assertEqual(tag(plain, "DateTimeOriginal"), "2020:08:09 10:11:12")
+            self.assertAlmostEqual(float(tag(plain, "GPSLatitude")), 51.5, places=4)
+            self.assertAlmostEqual(float(tag(plain, "GPSLongitude")), -0.12, places=4)
+            stored = next(dest.rglob("dated.jpg"))
+            self.assertEqual(tag(stored, "DateTimeOriginal"), "2015:05:05 05:05:05")
+            self.assertEqual(gb.verify(dest), 0)   # manifest has the post-EXIF hash
 
 
 if __name__ == "__main__":

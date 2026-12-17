@@ -6,7 +6,8 @@
 #   Python 3.9 or newer, on Linux or macOS (takeout_sync.py uses fcntl, so it
 #   does not run on Windows; gphotos_backup.py does).
 #
-# System programs (install with your OS package manager, not pip)
+# System programs (install with your OS package manager, not pip;
+# ./install.sh does this for you)
 #   rclone    required by takeout_sync.py to download from Google Drive
 #             https://rclone.org/install/
 #               Debian/Ubuntu:  sudo apt install rclone    (or the newer script:
