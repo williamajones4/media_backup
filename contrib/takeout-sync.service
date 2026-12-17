@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/takeout-sync.service
+[Unit]
+Description=Pull Google Takeout exports from Drive into the local photo backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Edit these paths. %h is your home directory.
+ExecStart=/usr/bin/python3 %h/media_backup/takeout_sync.py sync \
+    --remote gdrive:Takeout \
+    --staging %h/takeout-staging \
+    --dest /mnt/backup/photos \
+    --delete-remote --album-links symlink
+Nice=10
+IOSchedulingClass=idle

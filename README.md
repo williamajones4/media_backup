@@ -65,7 +65,104 @@ python3 gphotos_backup.py verify --dest /mnt/backup/photos
 
 Re-hashes every file and reports any that are missing or corrupt.
 
-### Tests
+## Automatic sync from Google Drive (`takeout_sync.py`)
+
+Have Takeout deliver scheduled exports to Google Drive. This script then downloads
+each new export, imports it with `gphotos_backup.py`, and cleans up.
+
+### 1. Set up the Takeout schedule
+
+At <https://takeout.google.com>: select only **Google Photos** → **Delivery method: Add to Drive**
+→ **Frequency: Export every 2 months for 1 year** → .zip or .tgz, 50 GB parts.
+The archives arrive in a `Takeout` folder in My Drive.
+
+> Archives count against your Google storage until they are removed. `--delete-remote` removes
+> them after a successful import. If your library is bigger than your free Drive space, deliver
+> to Dropbox or OneDrive instead and point `--remote` at that rclone remote.
+
+### 2. Connect rclone to Google Drive
+
+Install [rclone](https://rclone.org/install/), then run `rclone config`:
+`n` (new remote) → name `gdrive` → storage `drive` → leave client id/secret blank →
+scope `1` (full access, needed for `--delete-remote`; use `2` read-only if you won't delete) →
+accept the rest of the defaults and sign in. On a headless machine, choose "no" for auto config
+and follow its `rclone authorize` instructions on a computer with a browser.
+
+Check it works:
+
+```bash
+rclone lsf gdrive:Takeout
+```
+
+### 3. Run it
+
+```bash
+python3 takeout_sync.py sync --remote gdrive:Takeout --staging ~/takeout-staging \
+    --dest /mnt/backup/photos --delete-remote --dry-run
+```
+
+Drop `--dry-run` to do it for real. Each run:
+
+1. Lists `takeout-*.zip|tgz` archives in the Drive folder and groups them by export.
+2. Skips exports already imported, and exports whose newest archive is under
+   `--settle-hours` old (default 2), because Google may still be uploading parts.
+3. Downloads one export at a time to `--staging`, which needs free space for one full export,
+   then imports it.
+4. Records it in `~/takeout-staging/imported_exports.json` and deletes the local archives.
+   With `--delete-remote` it also deletes the Drive copies.
+
+If anything fails, the export is left in place and retried on the next run.
+
+### 4. Run it automatically
+
+Google has no API for reading your Takeout schedule, so the script polls instead.
+Listing a Drive folder is cheap, so running hourly is fine, and each export is
+imported within a couple of hours of Google finishing it.
+
+systemd (Linux), using the units in `contrib/`:
+
+```bash
+mkdir -p ~/.config/systemd/user && cp contrib/takeout-sync.* ~/.config/systemd/user/
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now takeout-sync.timer
+```
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+The last command keeps the timer running when you're logged out. Logs: `journalctl --user -u takeout-sync`.
+
+cron (Linux or macOS), via `crontab -e`:
+
+```
+17 * * * * /usr/bin/python3 $HOME/media_backup/takeout_sync.py sync --remote gdrive:Takeout --staging $HOME/takeout-staging --dest /mnt/backup/photos --delete-remote >> $HOME/takeout-sync.log 2>&1
+```
+
+### 5. Check the schedule
+
+```bash
+python3 takeout_sync.py status --staging ~/takeout-staging --remote gdrive:Takeout
+```
+
+```
+Schedule started:   2026-10-01 08:00 UTC
+Exports so far:     2 of 6
+Last export:        2026-12-01 08:00 UTC
+Next export due:    2027-02-01 08:00 UTC
+Schedule ends:      2027-08-01 08:00 UTC
+
+  2026-10-01 08:00 UTC  imported 2026-10-01T11:02:13+00:00 (8211 new of 8211)
+  2026-12-01 08:00 UTC  imported 2026-12-01T10:47:55+00:00 (164 new of 8375)
+```
+
+This is worked out from the timestamps in the archive names, since Google won't report it.
+It flags an overdue export, and warns when the schedule is on its last export or has run out,
+so you know to create a new one. Every sync also logs these lines.
+
+## Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
