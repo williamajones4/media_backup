@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# The media-backup command inside the Docker image. From the host, run e.g.:
+#
+#   docker exec -it media-backup media-backup guide          answers for rclone config
+#   docker exec -it media-backup media-backup rclone config  connect Google Drive
+#   docker exec media-backup media-backup sync               sync now (normally hourly)
+#   docker exec media-backup media-backup status             your Takeout schedule
+#   docker exec media-backup media-backup import             import archives in /import
+#   docker exec media-backup media-backup report --verify    what's safe to delete
+#   docker exec media-backup media-backup verify             check every file
+#
+# Without a command the container runs "daemon": it syncs at start and then
+# every SYNC_INTERVAL_MINUTES. Everything runs as PUID:PGID, not root.
+
+set -euo pipefail
+
+APP_DIR=${APP_DIR:-/app}
+CONFIG_DIR=${CONFIG_DIR:-/config}
+PHOTOS_DIR=${PHOTOS_DIR:-/photos}
+STAGING_DIR=${STAGING_DIR:-/staging}
+IMPORT_DIR=${IMPORT_DIR:-/import}
+REQUIRE_MOUNTS=${REQUIRE_MOUNTS:-1}   # tests turn this off
+PUID=${PUID:-99} PGID=${PGID:-100}
+REMOTE=${REMOTE:-gdrive:Takeout}
+export RCLONE_CONFIG=${RCLONE_CONFIG:-$CONFIG_DIR/rclone/rclone.conf}
+export HOME=$CONFIG_DIR PYTHONUNBUFFERED=1
+umask "${UMASK:-002}"
+
+CONTAINER=${CONTAINER_NAME:-media-backup}
+EXEC="docker exec -it $CONTAINER media-backup"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+die() { log "error: $*" >&2; exit 1; }
+
+# Run a command as PUID:PGID when we are root.
+as_user() {
+    if [ "$(id -u)" -eq 0 ] && [ "$PUID" != 0 ]; then
+        setpriv --reuid="$PUID" --regid="$PGID" --clear-groups -- "$@"
+    else
+        "$@"
+    fi
+}
+
+bool() {
+    case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|y|on) echo true ;;
+        0|false|no|n|off|"") echo false ;;
+        *) die "expected true or false, got '$1'" ;;
+    esac
+}
+
+# Options for the import, from the container's variables.
+PLEX=$(bool "${PLEX:-false}")
+WRITE_EXIF=$(bool "${WRITE_EXIF:-$PLEX}")
+LIVE_VIDEOS=${LIVE_VIDEOS:-$([ "$PLEX" = true ] && echo separate || echo keep)}
+IMPORT_OPTS=(--dest "$PHOTOS_DIR" --album-links "${ALBUM_LINKS:-symlink}" --live-videos "$LIVE_VIDEOS")
+[ "$WRITE_EXIF" = true ] && IMPORT_OPTS+=(--write-exif)
+SYNC_OPTS=(--staging "$STAGING_DIR" --remote "$REMOTE" "${IMPORT_OPTS[@]}")
+[ "$(bool "${DELETE_REMOTE:-false}")" = true ] && SYNC_OPTS+=(--delete-remote)
+
+check_mounted() {   # dir, description
+    if [ "$REQUIRE_MOUNTS" = 1 ] && ! mountpoint -q "$1"; then
+        die "$1 ($2) isn't mapped to a folder on the host. Without it, files would be
+written inside the container and lost when it is recreated. Map it with
+-v /path/on/host:$1 (docker/setup-container.sh does this for you)."
+    fi
+}
+
+check_writable() {   # dir, description
+    check_mounted "$1" "$2"
+    as_user test -w "$1" || die "user $PUID:$PGID can't write to $1 ($2). Fix the folder's owner
+on the host (e.g. chown -R $PUID:$PGID /path/on/host) or change PUID/PGID."
+}
+
+prepare() {
+    check_mounted "$CONFIG_DIR" "settings and the Google Drive connection"
+    mkdir -p "$CONFIG_DIR/rclone"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "$PUID:$PGID" "$CONFIG_DIR" "$CONFIG_DIR/rclone"
+        [ ! -e "$RCLONE_CONFIG" ] || chown "$PUID:$PGID" "$RCLONE_CONFIG"
+    fi
+    check_writable "$PHOTOS_DIR" "photo library"
+    check_writable "$STAGING_DIR" "download folder"
+}
+
+drive_connected() {
+    as_user rclone listremotes 2>/dev/null | grep -qxF "${REMOTE%%:*}:"
+}
+
+run_sync() {
+    if ! drive_connected; then
+        log "Google Drive isn't connected yet (no rclone remote '${REMOTE%%:*}')."
+        log "Connect it from the host:  $EXEC guide   then   $EXEC rclone config"
+        return 0
+    fi
+    as_user python3 "$APP_DIR/takeout_sync.py" sync "${SYNC_OPTS[@]}" "$@" \
+        || log "sync finished with problems (exit $?)"
+}
+
+cmd_daemon() {
+    prepare
+    local interval=${SYNC_INTERVAL_MINUTES:-60}
+    case "$interval" in ''|*[!0-9]*) die "SYNC_INTERVAL_MINUTES must be a whole number" ;; esac
+    trap 'log "stopping"; exit 0' TERM INT
+    log "media-backup started: library $PHOTOS_DIR, downloads $STAGING_DIR, Drive $REMOTE"
+    log "sync options: ${SYNC_OPTS[*]}"
+    if [ "$interval" = 0 ]; then
+        log "SYNC_INTERVAL_MINUTES=0: no automatic sync. Run: docker exec $CONTAINER media-backup sync"
+        while true; do sleep 3600 & wait $!; done
+    fi
+    while true; do
+        run_sync
+        log "next check in $interval minute$([ "$interval" = 1 ] || echo s)"
+        sleep $((interval * 60)) & wait $!
+    done
+}
+
+cmd_import() {
+    prepare
+    local files=("$@")
+    if [ ${#files[@]} -eq 0 ]; then
+        shopt -s nullglob nocaseglob
+        files=("$IMPORT_DIR"/takeout-*.zip "$IMPORT_DIR"/takeout-*.tgz "$IMPORT_DIR"/takeout-*.tar.gz)
+        shopt -u nullglob nocaseglob
+        [ ${#files[@]} -gt 0 ] || die "no takeout-*.zip/.tgz files in $IMPORT_DIR. Map a folder
+of downloaded archives to $IMPORT_DIR, or give file paths inside the container."
+    fi
+    # Share the sync's lock so an import and a sync never write at the same time.
+    as_user flock "$STAGING_DIR/.lock" \
+        python3 "$APP_DIR/gphotos_backup.py" import "${IMPORT_OPTS[@]}" "${files[@]}"
+}
+
+cmd_guide() {
+    cat <<EOF
+
+Connecting rclone to Google Drive
+
+Run this on the server's terminal (on Unraid: the >_ Terminal button):
+
+    $EXEC rclone config
+
+Answer its questions like this. Type the answer shown, and press Enter alone
+where it says "(blank)".
+
+  Question                                   Type
+  -----------------------------------------  ------------------------------
+  n/s/q>  (new remote, set password, quit)   n
+  name>                                      ${REMOTE%%:*}
+  Storage>  (long list of services)          drive
+  client_id>                                 (blank)
+  client_secret>                             (blank)
+  scope>                                     1   full access: needed for
+                                                 DELETE_REMOTE=true
+                                             2   read-only: if you will never
+                                                 delete from Drive
+                                             (not 3: it can't see Takeout's files)
+  service_account_file>                      (blank)
+  Edit advanced config?  y/n>                n
+  Use auto config?  y/n>                     n
+    (newer rclone: "Use web browser to automatically authenticate
+     rclone with remote?")
+    rclone then prints a command like:
+        rclone authorize "drive" "eyJzY29wZSI6ImRyaXZlIn0"
+    1. On a computer WITH a web browser (your laptop), install rclone
+       (https://rclone.org/downloads/, ideally the same version as here:
+       $(rclone version 2>/dev/null | head -1)). No configuration is needed there.
+    2. Run the exact command rclone printed, on that computer.
+    3. Sign in to the Google account that receives your Takeout exports
+       and click Allow.
+    4. That computer prints a long token between "--->" and "<---End
+       paste". Copy all of it, including the braces.
+  config_token>                              (paste the token)
+  Configure this as a Shared Drive (Team Drive)?  y/n>   n
+  Keep this remote?  y/e/d>                  y
+  e/n/d/r/c/s/q>  (back at the menu)         q
+
+Check it works (an error about a missing directory just means Takeout has
+not delivered anything to Drive yet):
+
+    $EXEC rclone lsf $REMOTE
+
+EOF
+}
+
+usage() { sed -n '2,13s/^# \{0,1\}//p' "$0"; }
+
+cmd=${1:-daemon}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    daemon) cmd_daemon ;;
+    sync) prepare; run_sync "$@" ;;
+    status) as_user python3 "$APP_DIR/takeout_sync.py" status --staging "$STAGING_DIR" --remote "$REMOTE" "$@" ;;
+    import) cmd_import "$@" ;;
+    report) as_user python3 "$APP_DIR/gphotos_backup.py" report --dest "$PHOTOS_DIR" "$@" ;;
+    verify) as_user python3 "$APP_DIR/gphotos_backup.py" verify --dest "$PHOTOS_DIR" "$@" ;;
+    rclone) as_user rclone "$@" ;;
+    guide) cmd_guide ;;
+    shell) exec bash "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac
